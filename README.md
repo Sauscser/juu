@@ -187,38 +187,53 @@ coverage, administrative names, and licenses vary by country and level. This
 uses no paid map API or street-map tiles, but detailed boundary selection
 requires an internet connection. Keep organization, manager, target, and
 event-attribution data in the existing company-scoped backend. Custom polygon
-drawing, coordinate-to-jurisdiction event attribution, and target-attainment
-calculations are not implemented yet.
+drawing and automatic coordinate-to-jurisdiction event attribution are not
+implemented: report-time GPS filtering does not assign or change an event's
+organization unit. Target comparisons are available when a saved target matches
+the selected metric, reporting interval, organization scope, and date range;
+geographic filtering does not infer or allocate targets to arbitrary map areas.
 
 ### Recommended low-cost first map
 
 The CEO/company admin starts by building the first organization level.
 Geographic jurisdiction is optional: the form offers it first, but a unit can
 be created without one for companies or teams that are not place-bound. When
-needed, the boundary picker starts with a global country map and guides the
-admin through one selector at a time: continent, country, then the selected
-country's administrative units. The admin can save the scope at any step:
-select the whole continent for a continental leader, the whole country for a
-country leader, or an administrative area for a more local leader. Continent
-and country selections use stable Natural Earth identifiers; country and
-continent are preserved as context on lower-level selections. The
-administrative unit label comes from geoBoundaries metadata and is
-shown in singular form (for example, State in the United States and County in
-Kenya); deeper units such as Sub-County and Ward are offered only where that
-country has data. After a country is chosen, the world map is replaced by that
-country's boundaries. Selecting a local unit on the map or in search immediately
-updates the selected jurisdiction, search text, map highlight, and confirmation
-action; search can be edited to choose a different unit. The admin assigns the
-selected geographic scope to an organization unit, then
+needed, the boundary picker uses one search input for the current geographic
+level and a map that drills down from the world to continent, country, and the
+administrative levels available for that country. Clicking the map or choosing
+a search result advances the same input to the next level; breadcrumbs return
+to any earlier level, including the world map. In assignment mode, the selected
+area is saved only after confirmation. Continent and country selections use
+stable Natural Earth identifiers; country and continent are preserved as
+context on lower-level selections. Administrative names come from geoBoundaries
+metadata, so the picker can represent different hierarchies such as US states
+and counties, French regions and departments, or Kenyan counties, sub-counties,
+and wards. If child boundaries do not match the selected parent's geometry, the
+picker warns and offers the available child areas rather than blocking
+navigation. Levels with more than 5,000 areas require confirmation before
+loading; levels with more than 50,000 areas are not loaded interactively to
+avoid excessive downloads. Countries without open administrative data remain
+selectable at country level. The admin assigns the selected geographic scope to
+an organization unit, then
 invites a first-level leader by entering their email; full name and
 international-format phone number are optional contact details. That leader
 can create direct child units beneath their assigned unit and invite the
-next-level leaders. Once the structure exists, the CEO or an officer may add
-products to the shared company catalog. Each product is stamped server-side
-with its creator's Cognito subject and available name/email; leader-created
-products also record the officer's assigned unit ID. The company admin's
-product creation is recorded at company level. Product creators cannot choose
-or change this attribution, and product entries remain available company-wide.
+next-level leaders. Once the structure exists, only the CEO (company admin) may
+create products in the shared company catalog. Each product is stamped
+server-side with its creator's Cognito subject and available name/email, and
+is recorded at company level. Team leaders cannot create products; they work
+with the products the CEO has already created. Products reach officers only
+through **cascaded assignment**: the CEO assigns a subset of products (and a
+geographic jurisdiction) to each first-level unit; each leader may then assign
+any subset of the products they hold, plus a jurisdiction, to the units
+directly beneath them, and so on down. For example, if the CEO creates products
+A-K, Manager 1 may hold A, B, D and F, and can hand A and B to the Nairobi
+county manager and D and F to the Mombasa county manager; Manager 2 holds C, E,
+G and H and can hand C, E and G to Machakos and H to Nakuru. Products I, J and K
+stay unassigned and are visible to nobody but the CEO. A unit can never receive
+a product its parent does not hold, and narrowing a parent automatically
+narrows everything beneath it. Product creators cannot choose or change
+this attribution, and product entries remain available company-wide.
 The pattern repeats down the hierarchy, with every hierarchy write checked
 against the leader's assigned unit on the server. Administrators can assign targets to
 units. Invitations assign the trusted Cognito
@@ -228,9 +243,12 @@ workspace and API limit reports to that unit and its active descendants.
 Provided invitee phone numbers are stored as contact details but are not
 SMS-verified or used to deliver invitations; invitations are sent by email.
 Partner events may include the optional company-scoped `orgUnitId`; Juu
-validates it against an active unit before storing it. Events without an
-`orgUnitId` remain in company-wide reports but are excluded from unit-scoped
-reports.
+validates it against an active unit that holds the event's product before
+storing it. When an event has no `orgUnitId` but carries a GPS `location`, Juu
+places it in the deepest active unit whose jurisdiction contains that point and
+which holds the event's product (see \"Automatic team attribution\" below). Events
+that end up with no unit remain in company-wide reports but are excluded from
+unit-scoped reports.
 
 The local global country map uses Natural Earth 1:110m country outlines from
 `frontend/public/data/world-countries.geojson` (public domain); it shows
@@ -250,11 +268,14 @@ The previous Kenya ADM1 county (Public Domain) and ADM2 sub-county (CC BY 3.0
 IGO) files remain bundled as licensed reference data. Sources and attribution
 are recorded in `frontend/public/data/ATTRIBUTION.txt`.
 
-Boundaries are currently labels and visual selectors attached to a unit. Juu
-does not yet perform point-in-polygon matching, so the partner must explicitly
-send the known `orgUnitId` with an event when it can safely determine the unit.
-Custom drawn territories, spatial overlap resolution, historical hierarchy
-snapshots, and automatic attribution are future work. Google remains optional:
+Boundaries attached to organization units are used for display and jurisdiction
+selection. Performance reports can separately filter events by whether their
+GPS coordinate lies within a selected map boundary; this is a report-time
+filter only. Juu does not automatically attribute an event to a team by its
+GPS point, so the partner must explicitly send a known `orgUnitId` when it can
+safely determine the unit. Custom drawn territories, spatial overlap
+resolution, historical hierarchy snapshots, and automatic attribution are
+future work. Google remains optional:
 using Google Places/Maps would add usage-based billing and Google display and
 content-policy requirements; the current feature does not use Google.
 
@@ -392,6 +413,56 @@ are created:
 }
 ```
 
+#### Automatic team attribution
+
+Example: one M-Pesa integration serves Mombasa, Marsabit and every other county.
+If you send `location` (latitude/longitude) and no `orgUnitId`, Juu finds the
+deepest active unit whose jurisdiction contains the point and which holds the
+event's product, stores the event under that unit, and returns
+`attributedOrgUnitId` in the `202` response. A Mombasa transaction therefore
+reaches the Mombasa county manager, and Marsabit's reaches Marsabit's. If
+several units match (a county and a sub-county), the deepest wins. If none
+matches, the event stays company-wide. Limits: this works only for units whose
+jurisdiction is a Kenyan county (ADM1), sub-county (ADM2) or the country
+Kenya, because only those boundaries are bundled on the server; other
+jurisdictions need an explicit `orgUnitId`. Attribution uses the GPS point you
+send, so it is only as accurate as that point.
+
+#### Where each value in the event comes from
+
+Copy these from the Juu dashboard (once; keep them in your backend
+configuration):
+
+- `productId`: **Products** page. The ID is printed under each product's name.
+  Keep a lookup from your own product or service to this ID.
+- `orgUnitId` (optional): **Organization** page, **Unit ID** in the selected
+  unit's details. You integrate once for the whole company, not once per team,
+  so do not hard-code one team. Either leave it out and let Juu attribute the
+  event by GPS (below), or look it up per event from something your system
+  already knows (agent, till, branch or county code to Unit ID). A supplied
+  `orgUnitId` must be a team that holds the product, otherwise ingestion
+  returns `422`, and it always wins over GPS.
+- `locationId` (optional): **Locations** page, printed under each branch or
+  region.
+- `eventType` and the keys inside `fields`: **Event contract** page, exactly as
+  written.
+- `contractVersion`: **Event contract** page, shown as the active version at
+  the top (for example `v6`). Update it in your backend whenever you publish a
+  new contract. It can also be read from `GET /v1/admin/event-contract`, but
+  that call needs a signed-in admin, not the integration key.
+- The `x-uppy-api-key` header: **Integration keys** page (shown once).
+
+Generate these in your own company system for every event:
+
+- `eventId`: your own unique reference (transaction, receipt or case number).
+  Juu does not issue it; reusing one returns `409`.
+- `occurredAt`: when your system recorded the activity, as an ISO 8601 time
+  with a time zone.
+- The values inside `fields` (for example `amount`, `fee`, `channel`): real
+  values from your own record of the activity.
+- `location` (optional): the latitude and longitude your app or device
+  captured. Juu never derives it.
+
 ### Flexible fields and meaningful analysis
 
 - Each event uses a common envelope for fields such as event ID, event type,
@@ -440,9 +511,11 @@ not silently interpreted as zero or as successful performance.
 ## Company setup and integration workflow
 
 1. The company admin first builds the organization structure and invites the
-   first-level leaders. After this setup, company admins and team leaders can
+   first-level leaders. After this setup, only the CEO (company admin) can
    add products to the shared company catalog; each entry is attributed to the
-   signed-in officer and their hierarchy scope. Admins configure metrics,
+   signed-in CEO. Team leaders cannot create products. They work with the
+   products the CEO assigned to them (and can sub-assign to junior units,
+   together with a geographic jurisdiction). Admins configure metrics,
    targets, and event fields, while developers inspect the generated contract
    and integration guidance.
 2. Developers integrate from the partner's web, Android, or iOS application.
@@ -454,8 +527,9 @@ not silently interpreted as zero or as successful performance.
    location field if the app obtains it with permission; Juu cannot obtain it
    automatically.
 4. Financially authoritative event fields should be submitted by the partner's
-   trusted backend where possible. The current integration key is a server
-   secret and must not be embedded in a web bundle or Android/iOS app. Direct
+   trusted backend where possible. The current integration key is a single
+   company-wide server secret (it serves all of the company's products,
+   metrics and contract versions) and must not be embedded in a web bundle or Android/iOS app. Direct
    mobile/web SDK ingestion needs a separate, restricted short-lived
    credential flow before it is safe to enable.
 5. The integration sends only configured fields, never sender name, phone, or
@@ -463,6 +537,79 @@ not silently interpreted as zero or as successful performance.
    and associates each event with the correct company and contract version,
    then makes authorized performance results available in the company's
    dashboard.
+
+### Step-by-step: from an empty company to reports
+
+The order below matters because each step depends on the one before it. The
+same steps appear in the console's Developer guide.
+
+1. **Build the organization (CEO / company admin).** Open Organization and
+   create the first-level units, such as regions, counties, branches or
+   departments. Give each unit a jurisdiction by searching for an
+   administrative area or drawing a custom territory. Then invite one leader
+   per unit. Each leader signs in with their own account, sees only their
+   unit and its descendants, and may create only direct child units beneath
+   their own unit and invite the next-level leader there. Juu does not assume
+   any fixed structure; use as many levels as the company needs. Products are
+   assigned to units after step 2 (see below).
+2. **Create products (CEO only).** Open Products and add each thing you want to track
+   results for (a service, item, programme or activity). Juu generates a
+   product ID. Team leaders cannot create products; they work with the
+   products assigned to them. **Assign products to units:** back in
+   Organization, tick the products each first-level unit may work with (the CEO
+   chooses from every active product; products left unassigned are hidden from
+   all officers). Each leader then opens their reporting tree, selects a direct
+   child unit and ticks a subset of their own products for it. Leaders see only
+   the products, metrics, targets, reports and events assigned to their unit
+   and the units beneath it. Products can only be added once at least one active
+   organization unit exists. Deactivating a product hides it, and every event
+   type, metric and target that depends on it, from the console. The stored
+   data is kept for history, and new events for that product are rejected.
+3. **Create reporting locations (optional).** Locations such as branches or
+   regions can scope targets and group reports. Sender GPS is separate and
+   optional.
+4. **Publish the event contract.** Open Event contract and define each event
+   type (for example `money_transfer`) with its fields (for example `amount`,
+   a number measure). Link every event type to one or more active products.
+   Publishing creates a new version; earlier versions are preserved, so
+   historical data never changes meaning.
+5. **Define metrics.** Open Metrics and choose the contract event type, one
+   numeric measure field (or two combined with add, subtract, multiply or
+   divide), an aggregation (sum, average, minimum, maximum or count) and
+   whether higher or lower is better. Metrics are immutable after creation.
+   Create a replacement instead of editing one.
+6. **Set targets.** The CEO sets company-wide targets for products they
+   created. Each leader may then target only products assigned to their own
+   unit, for their own unit's team.
+7. **Generate the integration key.** Open Integration keys and choose Create
+   integration key. The secret is shown once, so copy it immediately.
+   **One key serves the whole company.** It is not tied to a product, metric,
+   event type or contract version. Every event carries its own `productId`,
+   `eventType` and `contractVersion`, and Juu validates those against the
+   company that owns the key. You may create more than one key, for example
+   one per partner system, so each can be revoked or rotated independently,
+   but you never need a key per product.
+8. **Store the key in your backend.** Keep it in your server's secret store or
+   environment configuration and send it in the `x-uppy-api-key` header. Never
+   put it in a web bundle or Android/iOS app. To rotate, create a replacement
+   key, deploy it, then revoke the old one.
+9. **Integrate event creation.** From your trusted server, send one
+   `POST /v1/events` per completed business activity, following the contract
+   (see "Partner event data" and the Developer guide for the request fields).
+   Include the product ID, event type, current contract version, a unique
+   `eventId`, `occurredAt` and the contract fields. Add `orgUnitId` when your
+   backend knows the responsible team, and `location` when the contract
+   allows GPS.
+10. **Send events and generate data.** A successful event returns `202`. A
+    repeated `eventId` returns `409`, invalid data `422`, and an unknown or
+    revoked key `401`. Ingestion also requires Juu billing to be active, and
+    it pauses with `402` while an invoice is overdue.
+11. **View reports.** Open Performance. The CEO sees company-wide results and
+    can filter by unit; each leader sees only their unit and its descendants.
+    Reports show metric trends, comparisons, map aggregates (rounded to about
+    200 m, with no personal identifiers) and actual versus target where an
+    eligible target exists. Events without `orgUnitId` appear only in
+    company-wide reports.
 
 ## Design principles
 
@@ -527,27 +674,70 @@ layer.
   targets through tenant-scoped `/v1/admin/config/{resource}` routes. Lists
   are paginated; resource IDs are generated by Juu and scoped to the
   authenticated company.
-- The authenticated `GET /v1/admin/performance` report evaluates an active
+- The authenticated `GET` or `POST /v1/admin/performance` report evaluates an active
   metric formula over that company's events and returns summary actuals,
-  product comparisons, day/week/month buckets, reporting-location totals, and
-  coarse sender-location cells. Use `metricId`, `from`, and `to` (UTC calendar
-  dates); optionally provide `bucket`, `productId`, or `locationId`. Reports
-  are limited to 90 calendar days, 20 DynamoDB query pages, and 5,000 scanned
-  events per request. Events
+  product and organization-unit comparisons, day/week/month/quarter/year buckets,
+  reporting-location totals, and coarse sender-location cells. The admin and
+  leader workspaces present actual/target/variance summaries, trend charts,
+  product comparisons and mix, privacy-aggregated GPS dots, and administrative
+  region fills where event organization-unit IDs match saved jurisdiction
+  boundaries. A selected geographic boundary filters events by GPS point and
+  includes events whether or not they have an organization-unit assignment.
+  The separate optional `orgUnitId` filter intersects that geography with the
+  selected active unit and its descendants; leader requests are additionally
+  constrained to the authenticated leader's unit subtree. POST requests accept
+  a GeoJSON `locationGeometry` alongside `metricId`, `from`, and `to` (UTC
+  calendar dates); `bucket`, `productId`, `locationId`, and `orgUnitId` are
+  optional. In the dashboards, the geography picker starts at continent and
+  can drill through each country's available administrative levels; selecting
+  a boundary filters GPS events, while the separate team selector filters
+  assigned organization units. The company admin can select any active company
+  unit. A leader can select only their assigned unit or an active descendant.
+  Daily reports are limited to 90 calendar days; weekly, monthly, quarterly,
+  and annual reports are limited to 10 years. All reports remain
+  bounded to 20 DynamoDB query pages and 5,000 scanned events per request. Events
   with missing or non-finite formula inputs are counted as excluded rather
-  than treated as zero. GPS points are grouped into 0.05-degree cells and only
-  cells with at least five matching events are returned; exact coordinates
-  are never included in the report response.
+  than treated as zero. Event-level metric distributions include mean, sample
+  standard deviation, quartiles, and at most 12 histogram bins; individual event
+  observations are not returned. Distribution summaries are unavailable for
+  count and calculated metrics. GPS points are grouped into 0.0018-degree (~200 m) cells
+    and every cell with at least one matching event is returned as a dot at the
+    cell centre; exact coordinates are never included in the report response.
+- The Performance view (admin and leader) opens with three ways to run a
+  report: **one product** (KPIs, trend, team and product charts for that
+  product, with a team-level selector offering only levels beneath the
+  signed-in person whose units hold the product), **a batch of products**
+  (the same views over several of the person's assigned products, via the
+  optional `productIds` array of up to 20 IDs, which cannot be combined with
+  `productId` or a calculated metric, and which leaders may only use for
+  products their manager targeted), and **paired products** (left and right
+  product groups combined with add, subtract, multiply or divide; no map).
+  The one-product and batch views end with a single map. Selecting an area on
+  it re-runs the report for that area, so every figure above it re-organises
+  to the selection; the server still scopes leaders to their unit subtree.
+- The one-product and batch performance views let users select no comparison,
+  a saved target (one-product view), the immediately preceding range, the same
+  dates one year earlier, or custom comparison dates. Historical comparisons
+  use the same metric, products, organization scope, reporting interval, and
+  geography filters as the current report; the dashboard summarizes the
+  comparison value and absolute/percentage change. Users can also choose the
+  automatic dashboard, summary cards, a trend line, period bars, or a histogram
+  of valid event-level metric values. The distribution view includes mean,
+  sample standard deviation, median, quartiles, and range. A Gaussian reference
+  curve can be selected when at least 30 observations have non-zero variation;
+  it is explicitly a reference fit and does not test for normality. Trend charts
+  include labeled, denser axes and can be expanded into a large overlay that
+  closes with its button, Escape, or a click outside the chart.
 - `POST /v1/admin/performance/combined` accepts a date range, operator, and
   `left`/`right` arrays of `{metricId, productId}` selections; an optional
-  `orgUnitId` limits an admin report to that unit's subtree. Each side accepts
-  up to 20 selections, and each group must use a consistent unit. The report
-  combines values by matching reporting bucket (daily in the current view),
-  then applies the selected operation between groups. The leader equivalent,
-  `POST /v1/leader/performance/combined`, always derives its organization scope
-  from the authenticated leader and rejects a client-supplied unit. Both
-  endpoints reuse the bounded event read across all selected metrics during
-  that combined request.
+  `orgUnitId` limits an admin report to that unit's subtree; an optional
+  `locationGeometry` applies the same GPS geography filter as an individual
+  report. Each side accepts up to 20 selections, and each group must use a
+  consistent unit. The report combines values by matching the selected
+  reporting bucket, then applies the selected operation between groups. The
+  leader equivalent permits a requested unit only when it is the leader's
+  assigned unit or an active descendant. Both endpoints reuse the bounded
+  event read across all selected metrics during that combined request.
 - The intended platform onboarding flow is for a person to sign up, then the
   trusted AWS operator to assign the first executive's Cognito group membership
   once. Juu Executives then create/review company profiles and invite the
@@ -574,11 +764,11 @@ layer.
   constants, and arithmetic operations. In the Performance view, users can
   optionally group multiple event-derived product metrics on either side of an
   addition, subtraction, multiplication, or division. The view combines the
-  groups by reporting day without saving a new metric or changing existing
-  targets; addition and subtraction require matching units. Matching fixed
-  targets can be selected for every group item to show the combined target
-  variance; a target must match the selected product, metric, organization
-  unit, and exact date range. Existing saved percentage targets remain
+  groups by the selected reporting interval without saving a new metric or
+  changing existing targets; addition and subtraction require matching units.
+  Matching fixed targets can be selected for every group item to show the
+  combined target variance; a target must match the selected product, metric,
+  organization unit, and exact date range. Existing saved percentage targets remain
   available through the regular saved-target report flow. Previously saved
   calculated metrics remain readable for compatibility. Metrics and targets
   are immutable after creation; admins deactivate and replace them instead of rewriting
@@ -638,14 +828,26 @@ layer.
   `POST /v1/admin/config/products`; reads for team leaders use
   `GET /v1/leader/products`. Product creator metadata is stamped by the server
   and cannot be supplied or overridden by clients.
+- Product assignment: org units carry ssignedProductIds, set by the CEO through
+  POST/PUT /v1/admin/config/org-units and by leaders through
+  POST /v1/leader/org-units (new child) and
+  PUT /v1/leader/org-units/{unitId}/products with
+  { \"assignedProductIds\": [...] } for an active direct child. A unit may only receive
+  products its parent holds; a top-level unit may receive any active product.
+  A unit's effective scope is its assignment intersected with every ancestor's
+  and with active products. Performance, metrics, targets,
+  GET /v1/leader/products and GET /v1/leader/org-units are all limited to
+  that scope, and the performance endpoints return 403 for a product outside
+  the selected unit's scope. Existing units with no assignment have an empty
+  scope until the CEO assigns products. Ingestion rejects (422) an event whose
+  orgUnitId unit does not hold the event's product.
 - Company admins create company-wide targets through
   `POST /v1/admin/config/targets`. A company target cannot specify an
   organization unit and may use only active products created by that admin.
   Eligible product IDs are returned with `GET /v1/admin/config/targets`.
 - Team leaders create targets through `POST /v1/leader/targets`, using an
-  active product that has an active target from their direct manager. A
-  top-level leader inherits the CEO's company-wide targets; a nested leader
-  inherits only targets assigned to their direct manager's unit. The server
+  active product assigned to their unit through the cascade (see the product
+  assignment endpoints below). The server
   assigns the leader's active unit and records the authenticated officer as
   creator; a leader cannot target another unit or an undelegated product by
   sending different IDs. Leaders
@@ -659,7 +861,7 @@ layer.
   IDs alongside `metricId`, `productId` (for event-derived metrics), `from`,
   and `to`. The leader workspace can load a saved target's metric, comparison,
   threshold, and date range into the performance report. Leaders can review
-  their own targets through `GET /v1/leader/targets`. Company
+  targets in their assigned subtree through `GET /v1/leader/targets`. Company
   admins review the company-wide target register through
   `GET /v1/admin/config/targets`.
 - Standard event fields and company-defined custom fields are implemented in
@@ -672,6 +874,9 @@ layer.
   - `GET|POST /v1/admin/config/{products|locations|metrics}`
   - `GET /v1/admin/config/targets`
   - `GET|PUT|DELETE /v1/admin/config/{products|locations|metrics|targets}/{id}`
+  - `DELETE /v1/admin/config/products/{id}/permanent` permanently deletes an
+    inactive product and eligible dependent configuration while preserving
+    historical event records and contract versions.
   - `GET /v1/admin/performance`
   - `POST /v1/admin/performance/combined`
   - Product creation is blocked until at least one active organization unit
@@ -686,6 +891,15 @@ layer.
   product and reporting location; percentage targets also reference a second
   active metric and product. Deactivation is soft; stored events and
   configurations are retained.
+- Permanently deleting an inactive product is available only through the
+  company-admin `DELETE /v1/admin/config/products/{id}/permanent` route. The
+  delete runs as one conditional DynamoDB transaction, removes metrics and
+  targets that depend exclusively on that product, and removes its unit
+  assignments. Ingested events and earlier contract versions are preserved;
+  a new active contract version removes the deleted product's event links (or
+  clears the active-contract pointer if no event types remain). If the
+  dependent records exceed the transaction limit, no data is changed and the
+  delete must be arranged as a controlled cleanup.
 - Admin configuration is managed through `GET|POST` on a resource collection
   and `GET|PUT|DELETE` on an item ID. Create a product with `{"name":
   "Money transfers"}`; use its returned ID in event payloads. A metric
@@ -697,12 +911,17 @@ layer.
 - An initial React company console is under `frontend/`. It uses Cognito sign-in
   and the authenticated company-admin APIs to configure products, locations,
   event contracts, metrics, targets, organization units, and server
-  integration keys. Team leaders also have an authenticated flow to add
-  products to the shared company catalog, with product creator/unit metadata
-  derived by the backend. It includes event and calculated-metric performance
-  reporting and same-period percentage-of-reference reporting. Full target
-  attainment and geographic target comparisons remain future work. The developer
-  guide shows the current event-ingestion flow.
+  integration keys. Team leaders have an authenticated flow to view the
+  company's products and to build their own unit's child units, but they cannot
+  create products; product creator metadata is derived by the backend. It includes event and calculated-metric performance
+  reporting, same-period percentage-of-reference reporting, report-time GPS
+  geography filters, and daily/weekly/monthly/quarterly/annual performance
+  trends. Actual, matching saved-target, and variance summaries are shown where
+  an eligible target exists. Arbitrary geographic target allocation, automatic
+  historical assignment snapshots, and distinct-sender counting remain future
+  work. Automatic GPS-to-team attribution exists only for Kenyan county and
+  sub-county jurisdictions (see \"Automatic team attribution\"). The developer guide shows the current event-ingestion
+  flow.
 - To run the console locally, copy `frontend/.env.example` to
   `frontend/.env.local`, fill in the `ApiUrl`, `UserPoolId`, and
   `UserPoolClientId` stack outputs as the corresponding `VITE_` settings. The
@@ -733,20 +952,23 @@ layer.
 ## Usage-based company billing
 
 Company charges are usage-based in KES, with no free allowance or setup fee.
-Juu meters each newly accepted, unique partner event and each successful
-company or leader performance presentation read (including combined reports).
+When billing is enabled, Juu meters each newly accepted, unique partner event
+and each successful company or leader performance presentation read (including
+combined reports).
 Rejected events, duplicate event IDs, failed reports, and company setup or
 configuration operations are not customer-billable. Map-boundary rendering
 currently uses no paid map API or tile service.
 
 Platform executives configure separate ingestion and presentation rates per
-1,000 billable calls in the executive dashboard. The initial rates take effect
-immediately; later changes are scheduled for the next calendar month. Rates
-are captured with each company's monthly usage so later changes do not alter
-closed-month calculations. Until rates are configured and billing is explicitly
-enabled with a Pesapal secret, partner event ingestion and performance
-presentation endpoints return an explicit unavailable response rather than
-silently providing unmetered usage.
+1,000 billable calls in the executive dashboard, with no fixed maximum rate.
+The initial rates take effect immediately; later changes are scheduled for the
+next calendar month. Rates are captured with each company's monthly usage so
+later changes do not alter closed-month calculations. Until rates are configured
+and billing is explicitly enabled in deployment configuration, partner event
+ingestion returns an explicit unavailable response. Performance reports remain
+available for testing and are not metered until billing is enabled. Billing does
+not require an online payment provider; invoices can be reconciled manually by
+a Juu executive when paid offline.
 
 Company admins can view current-month usage and estimated charges in Billing
 and download a PDF invoice after a billing month closes. The company workspace
@@ -770,25 +992,25 @@ the company audit history and is available without Pesapal credentials. An
 invoice with a pending Pesapal checkout cannot be manually settled until that
 checkout is resolved, to reduce the risk of recording a second payment.
 
-Pesapal is sandbox-only by default, and billable usage is disabled by default
-even if a secret ARN is supplied. First deploy without enabling billing and
-use the stack's API URL output to register a GET IPN with Pesapal pointing to
-`<API_URL>/v1/billing/pesapal/ipn`. Then create an AWS Secrets Manager secret
-containing `consumerKey`, `consumerSecret`, and the returned `notificationId`.
-After verifying the sandbox account, IPN, and checkout configuration, explicitly
-enable billing by deploying with the complete secret ARN:
+Billing is always enabled in the deployed stack; it is no longer a deployment
+option. Configure positive KES rates in the executive dashboard to start
+metering and invoice generation, independently of online checkout:
 
 ```text
-npx cdk deploy UppyBackendStack -c webOrigin=https://your-console-domain -c pesapalSecretArn=arn:aws:secretsmanager:REGION:ACCOUNT:secret:NAME -c pesapalEnvironment=sandbox -c billingEnabled=true
+npx cdk deploy UppyBackendStack -c webOrigin=https://your-console-domain
 ```
 
-`billingEnabled` defaults to `false`; billable ingestion and presentations
-remain paused until both positive KES rates and billing activation are
-configured. Existing invoices remain accessible and payable while new usage
-is paused. Only use `-c pesapalEnvironment=live` and enable live billing after
-the live merchant account, credentials, IPN, customer rates, and checkout flow
-have been verified. Do not put Pesapal credentials in source control or CDK
-context values.
+Billable ingestion remains paused until
+both positive KES rates are configured. Performance
+reports are metered once billing is enabled. Invoices are generated and overdue balances pause new ingestion
+and report reads after the seven-day grace period. Juu executives can record
+offline payments or suspend/reactivate companies from the executive dashboard.
+For online checkout, first register a GET IPN with Pesapal pointing to
+`<API_URL>/v1/billing/pesapal/ipn`, then create an AWS Secrets Manager secret
+containing `consumerKey`, `consumerSecret`, and the returned `notificationId`.
+Only use `-c pesapalEnvironment=live` after the live merchant account,
+credentials, IPN, and checkout flow have been verified. Do not put payment
+credentials in source control or CDK context values.
 
 ## Current AWS deployment
 
@@ -842,29 +1064,39 @@ details within the assigned unit's active subtree. The backend stack reports
 `UPDATE_COMPLETE`; API health returns `ok`, unauthenticated leader-unit
 requests return `401` with the configured production CORS origin, and the
 production page plus JS/CSS assets return HTTP 200.
+On 2026-10-19, the cascaded product-assignment release was deployed. The CDK diff
+contained only the new protected `PUT /v1/leader/org-units/{orgUnitId}/products`
+route and a Lambda code update, with no replacements; the stack reports
+`UPDATE_COMPLETE`, API health returns `ok`, and an unauthenticated call to the new
+route returns `401`. Amplify deployment job 43 published the matching console
+(product pickers when creating or editing units, per-unit product lists, and
+unit-aware performance product choices); the production page and its JS/CSS
+assets return HTTP 200. Existing organization units have no product assignment
+until the CEO assigns products in Organization, so their leaders see no products,
+and ingestion rejects events for a product the event's unit does not hold.
+This release also deployed the previously uncommitted performance-workspace,
+geography-filter and executive-console source changes.
 
 ## Next backend and product steps
 
-1. Complete the company Performance view with actual-versus-target reporting,
-   comparisons, and geographic summaries.
-2. Add effective-dated hierarchy and leader assignments so historical reports
+1. Add effective-dated hierarchy and leader assignments so historical reports
    retain the organization that applied when an event occurred.
-3. Implement custom territory polygons and coordinate-based attribution only
+2. Implement custom territory polygons and coordinate-based attribution only
    after defining boundary licensing, overlap resolution, and ambiguous-match
    handling.
-4. Add other administrative boundary datasets only after reviewing their
+3. Add other administrative boundary datasets only after reviewing their
    coverage, licensing, and suitability.
-5. Add distinct-sender counting only when explicitly configured and backed by
+4. Add distinct-sender counting only when explicitly configured and backed by
    partner-provided pseudonymous identifiers or partner-aggregated counts.
-6. Add cluster analysis when there is enough comparable data; explain its
+5. Add cluster analysis when there is enough comparable data; explain its
    basis and avoid implying that correlations establish causes.
-7. Connect the Amplify app to a Git repository for automatic frontend
+6. Connect the Amplify app to a Git repository for automatic frontend
    deployments, if desired; the current production site uses manual static
    artifact uploads.
-8. Design platform SDKs for web, Android, and iOS. Keep financial event
+7. Design platform SDKs for web, Android, and iOS. Keep financial event
    submission server-authoritative; only allow direct client submission after
    a scoped, short-lived credential design is implemented.
-9. Add data-retention controls, operational monitoring, recovery settings, and
+8. Add data-retention controls, operational monitoring, recovery settings, and
    AWS budgets; validate access isolation and results before production use.
 
 ## Project status
@@ -882,10 +1114,15 @@ It also retains backend compatibility for previously saved calculated metrics
 and supports same-period percentage-of-reference reports/targets. The published
 workspaces provide an optional, report-time combined product analysis in
 addition to the existing single-metric and saved-target reports.
+The current source also includes report-time GPS boundary filtering, searchable
+and hierarchical geography selection, role-scoped organization-unit filtering,
+and daily, weekly, monthly, quarterly, and annual report intervals. These
+source changes, together with the cascaded product assignment, were
+build- and test-verified and deployed to the production API and Amplify app on
+2026-10-19.
 Public account registration is enabled for unassigned accounts; it grants no
 workspace access until a trusted operator assigns a Cognito group. NiSenti has
 not yet created organization units or leader assignments, and no partner
-events have been ingested. Full performance visualizations and target
-comparisons, historical assignments, custom territories and automatic
-geographic attribution, distinct-sender analysis, cluster analysis, platform
-SDKs, and production retention/recovery controls remain to be built.
+events have been ingested. Historical assignments, custom territories and
+automatic geographic attribution, distinct-sender analysis, cluster analysis,
+platform SDKs, and production retention/recovery controls remain to be built.

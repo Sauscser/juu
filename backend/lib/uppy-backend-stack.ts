@@ -15,19 +15,12 @@ export class UppyBackendStack extends cdk.Stack {
     const webOrigin = this.node.tryGetContext('webOrigin') ?? 'http://localhost:5173'
     const pesapalEnvironment = this.node.tryGetContext('pesapalEnvironment') ?? 'sandbox'
     const pesapalSecretArn = this.node.tryGetContext('pesapalSecretArn')
-    const billingEnabledContext = this.node.tryGetContext('billingEnabled') ?? 'false'
-    if (billingEnabledContext !== 'true' && billingEnabledContext !== 'false') {
-      throw new Error('billingEnabled must be true or false')
-    }
-    const billingEnabled = billingEnabledContext === 'true'
+    const billingEnabled = true
     if (pesapalEnvironment !== 'sandbox' && pesapalEnvironment !== 'live') {
       throw new Error('pesapalEnvironment must be sandbox or live')
     }
     if (pesapalSecretArn !== undefined && typeof pesapalSecretArn !== 'string') {
       throw new Error('pesapalSecretArn must be a complete Secrets Manager ARN')
-    }
-    if (billingEnabled && !pesapalSecretArn) {
-      throw new Error('pesapalSecretArn is required when billingEnabled is true')
     }
     const pesapalBaseUrl = pesapalEnvironment === 'live'
       ? 'https://pay.pesapal.com/v3'
@@ -109,6 +102,7 @@ export class UppyBackendStack extends cdk.Stack {
         target: 'node22',
         minify: true,
         sourceMap: true,
+        loader: { '.geojson': 'json' },
       },
     })
     table.grantReadWriteData(apiHandler)
@@ -124,6 +118,9 @@ export class UppyBackendStack extends cdk.Stack {
         'cognito-idp:AdminAddUserToGroup',
         'cognito-idp:AdminCreateUser',
         'cognito-idp:AdminDeleteUser',
+        'cognito-idp:AdminGetUser',
+        'cognito-idp:AdminListGroupsForUser',
+        'cognito-idp:AdminRemoveUserFromGroup',
       ],
       resources: [userPool.userPoolArn],
     }))
@@ -136,7 +133,13 @@ export class UppyBackendStack extends cdk.Stack {
           webOrigin,
           'http://127.0.0.1:4173',
         ],
-        allowHeaders: ['authorization', 'content-type', 'x-uppy-api-key'],
+        allowHeaders: [
+          'authorization',
+          'content-type',
+          'x-uppy-api-key',
+          'x-juu-company-id',
+          'x-juu-org-unit-id',
+        ],
         allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
         exposeHeaders: ['x-amzn-requestid', 'x-amz-apigw-id'],
         maxAge: 86400,
@@ -169,6 +172,7 @@ export class UppyBackendStack extends cdk.Stack {
       },
     })
 
+    // Preserve this order because the indexed IDs are already deployed.
     const routes: Array<{ key: string; admin?: boolean }> = [
       { key: 'GET /v1/health' },
       { key: 'POST /v1/events' },
@@ -211,14 +215,47 @@ export class UppyBackendStack extends cdk.Stack {
       { key: 'GET /v1/leader/products', admin: true },
     ]
 
-    routes.forEach((route, index) => {
-      new apigwv2.CfnRoute(this, `Route${index + 1}`, {
+    const addRoute = (id: string, route: { key: string; admin?: boolean }) => {
+      new apigwv2.CfnRoute(this, id, {
         apiId: httpApi.ref,
         routeKey: route.key,
         target: `integrations/${integration.ref}`,
         authorizationType: route.admin ? 'JWT' : 'NONE',
         authorizerId: route.admin ? jwtAuthorizer.ref : undefined,
       })
+    }
+    routes.forEach((route, index) => addRoute(`Route${index + 1}`, route))
+    addRoute('AdminEventContractVersionsGetRoute', {
+      key: 'GET /v1/admin/event-contract/versions',
+      admin: true,
+    })
+    addRoute('AdminPermanentProductDeleteRoute', {
+      key: 'DELETE /v1/admin/config/products/{productId}/permanent',
+      admin: true,
+    })
+    addRoute('AdminPerformancePostRoute', {
+      key: 'POST /v1/admin/performance',
+      admin: true,
+    })
+    addRoute('LeaderOrgUnitProductsPutRoute', {
+      key: 'PUT /v1/leader/org-units/{orgUnitId}/products',
+      admin: true,
+    })
+    addRoute('LeaderPerformancePostRoute', {
+      key: 'POST /v1/leader/performance',
+      admin: true,
+    })
+    addRoute('MembershipsGetRoute', {
+      key: 'GET /v1/me/memberships',
+      admin: true,
+    })
+    addRoute('AdminLeaderDeleteRoute', {
+      key: 'DELETE /v1/admin/org-units/{orgUnitId}/leaders/{leaderEmail}',
+      admin: true,
+    })
+    addRoute('LeaderLeaderDeleteRoute', {
+      key: 'DELETE /v1/leader/org-units/{orgUnitId}/leaders/{leaderEmail}',
+      admin: true,
     })
 
     new apigwv2.CfnStage(this, 'DefaultStage', {

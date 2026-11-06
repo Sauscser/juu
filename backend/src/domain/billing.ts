@@ -47,8 +47,9 @@ export function validateBillingRates(input: unknown): string[] {
   const errors: string[] = []
   for (const key of ['ingestionKesPer1000', 'presentationKesPer1000'] as const) {
     const value = input[key]
+    const cents = typeof value === 'number' ? Math.round(value * 100) : NaN
     if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 ||
-      value > 1_000_000 || Math.abs(value * 100 - Math.round(value * 100)) > 1e-7) {
+      !Number.isSafeInteger(cents) || Math.abs(value * 100 - cents) > 1e-7) {
       errors.push(`${key} must be a positive KES amount with at most two decimal places`)
     }
   }

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { ProductAssignmentPicker, type AssignableProduct } from './ProductAssignmentPicker'
 import type { GeoBoundarySelection } from './GeoBoundaryPicker'
 
 export type DirectoryUnit = {
@@ -9,6 +10,7 @@ export type DirectoryUnit = {
   jurisdiction?: GeoBoundarySelection
   leaderContacts?: Array<{ name?: string; email: string; phoneNumber?: string }>
   leaders?: string[]
+  assignedProductIds?: string[]
   active: boolean
 }
 
@@ -19,6 +21,11 @@ export function OrganizationDirectory({
   highlightedLeaderEmail,
   title,
   description,
+  products,
+  getAssignableProducts,
+  onSaveProducts,
+  onRemoveLeader,
+  canRemoveLeaders,
 }: {
   units: DirectoryUnit[]
   initialUnitId?: string
@@ -26,10 +33,22 @@ export function OrganizationDirectory({
   highlightedLeaderEmail?: string
   title: string
   description: string
+  products?: AssignableProduct[]
+  // Returns the products the signed-in user may hand to this unit, or undefined when they may not edit it.
+  getAssignableProducts?: (unit: DirectoryUnit) => AssignableProduct[] | undefined
+  onSaveProducts?: (unit: DirectoryUnit, productIds: string[]) => Promise<void>
+  onRemoveLeader?: (unit: DirectoryUnit, email: string) => Promise<void>
+  canRemoveLeaders?: (unit: DirectoryUnit) => boolean
 }) {
+  const [removingEmail, setRemovingEmail] = useState('')
   const [selectedUnitId, setSelectedUnitId] = useState(initialUnitId ?? units[0]?.id ?? '')
   const unitById = useMemo(() => new Map(units.map((unit) => [unit.id, unit])), [units])
   const selectedUnit = unitById.get(selectedUnitId)
+  const [draftProductIds, setDraftProductIds] = useState<string[]>([])
+  const [savingProducts, setSavingProducts] = useState(false)
+  useEffect(() => { setDraftProductIds(selectedUnit?.assignedProductIds ?? []) }, [selectedUnit])
+  const productNames = useMemo(() => new Map((products ?? []).map((product) => [product.id, product.name])), [products])
+  const assignable = selectedUnit && selectedUnit.active ? getAssignableProducts?.(selectedUnit) : undefined
 
   useEffect(() => {
     if (selectedUnitId && unitById.has(selectedUnitId)) return
@@ -92,6 +111,10 @@ export function OrganizationDirectory({
             <div><dt>Jurisdiction</dt><dd>{selectedUnit.jurisdiction
               ? `${selectedUnit.jurisdiction.boundaryName} · ${selectedUnit.jurisdiction.boundaryCanonical ?? selectedUnit.jurisdiction.boundaryLevel}`
               : 'No geographic boundary assigned'}</dd></div>
+            <div><dt>Unit ID (for events)</dt><dd><code>{selectedUnit.id}</code></dd></div>
+            <div><dt>Assigned products</dt><dd>{selectedUnit.assignedProductIds?.length
+              ? selectedUnit.assignedProductIds.map((id) => productNames.get(id) ?? id).join(', ')
+              : 'No products assigned yet'}</dd></div>
             <div>
               <dt>Leader{leads.length === 1 ? '' : 's'}</dt>
               <dd>{leads.length
@@ -103,11 +126,33 @@ export function OrganizationDirectory({
                     {leader.name ? `${leader.name} · ` : ''}{leader.email}
                     {leader.phoneNumber ? ` · ${leader.phoneNumber}` : ''}
                     {leader.email.toLowerCase() === highlightedLeaderEmail && <strong className="organization-invited-badge">Just invited</strong>}
+                    {onRemoveLeader && (canRemoveLeaders?.(selectedUnit) ?? true) && (
+                      <button
+                        type="button"
+                        className="text-button"
+                        disabled={removingEmail === leader.email}
+                        onClick={() => {
+                          if (!window.confirm(`Remove ${leader.name ?? leader.email} as leader of ${selectedUnit.name}? They lose access to this unit's products and jurisdiction.`)) return
+                          setRemovingEmail(leader.email)
+                          void onRemoveLeader(selectedUnit, leader.email).finally(() => setRemovingEmail(''))
+                        }}
+                      >{removingEmail === leader.email ? 'Removing…' : 'Remove'}</button>
+                    )}
                   </span>
                 ))
                 : 'No leader invited yet'}</dd>
             </div>
           </dl>
+          {assignable && onSaveProducts && (
+            <div className="stack-form">
+              <strong>Assign products to {selectedUnit.name}</strong>
+              <ProductAssignmentPicker products={assignable} value={draftProductIds} onChange={setDraftProductIds} emptyText="No products are available to assign." />
+              <button type="button" className="secondary-button" disabled={savingProducts} onClick={() => {
+                setSavingProducts(true)
+                void onSaveProducts(selectedUnit, draftProductIds).finally(() => setSavingProducts(false))
+              }}>{savingProducts ? 'Saving…' : 'Save product assignment'}</button>
+            </div>
+          )}
         </div>
       )}
     </section>

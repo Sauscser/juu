@@ -10,14 +10,22 @@ import {
   validateBillingRates,
 } from '../src/domain/billing'
 
-test('billing rates require positive KES values with at most two decimals', () => {
+test('billing rates have no fixed upper limit and allow at most two decimals', () => {
   assert.deepEqual(validateBillingRates({
     ingestionKesPer1000: 12.5,
     presentationKesPer1000: 3.25,
   }), [])
+  assert.deepEqual(validateBillingRates({
+    ingestionKesPer1000: 1_000_000.01,
+    presentationKesPer1000: 2_000_000,
+  }), [])
   assert.ok(validateBillingRates({
     ingestionKesPer1000: 0,
     presentationKesPer1000: 1.001,
+  }).length > 0)
+  assert.ok(validateBillingRates({
+    ingestionKesPer1000: Number.MAX_SAFE_INTEGER,
+    presentationKesPer1000: 1,
   }).length > 0)
   assert.ok(validateBillingRates(null).length > 0)
 })

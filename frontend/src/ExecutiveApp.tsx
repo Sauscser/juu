@@ -63,6 +63,8 @@ export function ExecutiveApp({
   const [adminName, setAdminName] = useState('')
   const [adminPhoneNumber, setAdminPhoneNumber] = useState('')
   const [createContactAttempted, setCreateContactAttempted] = useState(false)
+  const [createExisting, setCreateExisting] = useState(false)
+  const [adminExisting, setAdminExisting] = useState<Record<string, boolean>>({})
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
@@ -105,8 +107,9 @@ export function ExecutiveApp({
       const result = await apiRequest<{ message: string }>(
         apiUrl,
         '/v1/executive/companies',
-        { method: 'POST', body: { companyName: name, adminEmail, adminName, adminPhoneNumber } },
+        { method: 'POST', body: { companyName: name, adminEmail, adminName, adminPhoneNumber, existingUser: createExisting } },
       )
+      setCreateExisting(false)
       setName('')
       setAdminEmail('')
       setAdminName('')
@@ -139,8 +142,10 @@ export function ExecutiveApp({
           adminEmail: emailToInvite,
           adminName: nameToInvite,
           adminPhoneNumber: phoneToInvite,
+          existingUser: adminExisting[company.companyId] ?? false,
         } },
       )
+      setAdminExisting((current) => ({ ...current, [company.companyId]: false }))
       setAdminEmails((current) => ({ ...current, [company.companyId]: '' }))
       setAdminNames((current) => ({ ...current, [company.companyId]: '' }))
       setAdminPhones((current) => ({ ...current, [company.companyId]: '' }))
@@ -309,7 +314,11 @@ export function ExecutiveApp({
                 <strong>Contact details missing.</strong> The CEO invitation will still be sent by email, but any blank name or phone number will not be available in the company directory.
               </div>
             )}
-            <button className="primary-button" disabled={saving}>{saving ? 'Creating…' : 'Create company & invite CEO'}</button>
+            <label className="existing-user-toggle">
+              <input type="checkbox" checked={createExisting} onChange={(event) => setCreateExisting(event.target.checked)} />
+              CEO already has a Juu account — link without sending an invitation
+            </label>
+            <button className="primary-button" disabled={saving}>{saving ? 'Creating…' : createExisting ? 'Create company & link CEO' : 'Create company & invite CEO'}</button>
           </form>
         </section>
 
@@ -448,7 +457,15 @@ export function ExecutiveApp({
                           <strong>Contact details missing.</strong> The invitation will still be sent by email, but any blank name or phone number will not be available in the company directory.
                         </div>
                       )}
-                    <button className="secondary-button" disabled={saving}>Send invitation</button>
+                    <label className="existing-user-toggle">
+                      <input
+                        type="checkbox"
+                        checked={adminExisting[company.companyId] ?? false}
+                        onChange={(event) => setAdminExisting((current) => ({ ...current, [company.companyId]: event.target.checked }))}
+                      />
+                      Existing Juu user — link without sending an invitation
+                    </label>
+                    <button className="secondary-button" disabled={saving}>{adminExisting[company.companyId] ? 'Link existing user' : 'Send invitation'}</button>
                   </form>
                 )}
                 <form className="executive-inline-form executive-status-form" onSubmit={(event) => { void changeStatus(event, company) }}>
@@ -676,7 +693,7 @@ function BillingRatesPanel({ apiUrl }: { apiUrl: string }) {
         ? `New rates are scheduled to take effect ${result.effectiveMonth}. Current-month usage keeps its existing rates.`
         : result.billingEnabled
           ? `Billing is active at these rates from ${result.effectiveMonth}.`
-          : `Rates are saved from ${result.effectiveMonth}; billable usage remains paused until Pesapal is configured and billing is explicitly enabled.`)
+          : `Rates are saved from ${result.effectiveMonth}; billable usage remains paused until billing is enabled in the deployment configuration.`)
       await refresh()
     } catch (cause) {
       setError(errorMessage(cause))
@@ -690,17 +707,17 @@ function BillingRatesPanel({ apiUrl }: { apiUrl: string }) {
       <div>
         <p className="eyebrow">PLATFORM PRICING · KES</p>
         <h2>Usage rates</h2>
-        <p>Set charges per 1,000 billable calls, including AWS usage, salaries, power, rent, support, and profit. Initial rates apply immediately once Pesapal is configured; later changes take effect next calendar month. There is no free allowance, and setup/configuration actions are never metered.</p>
+        <p>Set charges per 1,000 billable calls, including AWS usage, salaries, power, rent, support, and profit. You can enter any positive rate; there is no fixed maximum. Once billing is enabled in deployment configuration, these rates apply even if online payments are not configured; later changes take effect next calendar month. Overdue invoices pause company activity after the seven-day grace period. There is no free allowance, and setup/configuration actions are never metered.</p>
         {settings && !settings.paymentsConfigured && (
           <div className="callout-warning">
-            <strong>Pesapal is not configured.</strong>
-            Rate settings can be saved, but billable usage remains paused until deployment credentials and the Pesapal IPN are configured.
+            <strong>Online payments are not configured.</strong>
+            Billing and invoices can run without an online payment provider. Record offline payments here after a company pays by bank transfer, mobile money, cash, or another method.
           </div>
         )}
-        {settings?.paymentsConfigured && !settings.billingEnabled && (
+        {!settings?.billingEnabled && (
           <div className="callout-warning">
             <strong>Billing is not enabled for this deployment.</strong>
-            Verify the Pesapal account and checkout in sandbox, then explicitly enable billing in the deployment configuration.
+            Rates can be saved, but metering and invoice generation remain paused until billing is enabled in the deployment configuration. PesaPal is not required.
           </div>
         )}
         {settings?.current && (
@@ -719,11 +736,11 @@ function BillingRatesPanel({ apiUrl }: { apiUrl: string }) {
       <form className="executive-rate-form" onSubmit={(event) => { void saveRates(event) }}>
         <label>
           Accepted partner data calls · KES per 1,000
-          <input type="number" min="0.01" max="1000000" step="0.01" value={ingestionRate} onChange={(event) => setIngestionRate(event.target.value)} required />
+          <input type="number" min="0.01" step="0.01" value={ingestionRate} onChange={(event) => setIngestionRate(event.target.value)} required />
         </label>
         <label>
           Performance presentation reads · KES per 1,000
-          <input type="number" min="0.01" max="1000000" step="0.01" value={presentationRate} onChange={(event) => setPresentationRate(event.target.value)} required />
+          <input type="number" min="0.01" step="0.01" value={presentationRate} onChange={(event) => setPresentationRate(event.target.value)} required />
         </label>
         <button className="primary-button" disabled={saving || loading}>{saving ? 'Saving…' : loading ? 'Loading rates…' : settings?.configured ? 'Schedule rate change' : 'Save billing rates'}</button>
       </form>

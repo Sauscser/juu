@@ -5,15 +5,20 @@ import {
   AdminAddUserToGroupCommand,
   AdminCreateUserCommand,
   AdminDeleteUserCommand,
+  AdminGetUserCommand,
+  AdminListGroupsForUserCommand,
+  AdminRemoveUserFromGroupCommand,
   CognitoIdentityProviderClient,
 } from '@aws-sdk/client-cognito-identity-provider'
 import {
   DynamoDBDocumentClient,
+  DeleteCommand,
   GetCommand,
   PutCommand,
   QueryCommand,
   TransactWriteCommand,
   UpdateCommand,
+  type TransactWriteCommandInput,
 } from '@aws-sdk/lib-dynamodb'
 import {
   GetSecretValueCommand,
@@ -50,8 +55,16 @@ import {
   type MetricDefinitionInput,
   type TargetInput,
 } from './domain/configuration'
-import { getCompanyAdminId, getCompanyLeaderSubject } from './domain/company-admin'
-import { areTargetProductsEligible, isTargetSetByManager } from './domain/target-scope'
+import { getCompanyAdminId, getCompanyLeaderSubject, getJwtGroups, getJwtSubject } from './domain/company-admin'
+import { areTargetProductsEligible } from './domain/target-scope'
+import { findUnassignableProducts, getEffectiveProductScope } from './domain/product-scope'
+import {
+  contractAfterProductDeletion,
+  isDeletableMetric,
+  metricsToDeleteWithProduct,
+} from './domain/product-deletion'
+import { attributeUnitByPoint } from './domain/geo-attribution'
+import { kenyaContainsPoint } from './geo-boundaries'
 import { isUppyExecutive } from './domain/executive'
 import { optionalContactValue, validateInviteeContact } from './domain/contact'
 import {
@@ -77,6 +90,7 @@ import {
   percentageOfReference,
   type PerformanceBucket,
   type PerformanceEvent,
+  type PerformanceGeometry,
   type PerformanceMetric,
   type PerformanceReport,
 } from './domain/performance'
@@ -93,7 +107,7 @@ const database = DynamoDBDocumentClient.from(new DynamoDBClient({}), {
 })
 
 function isBillingEnabled(): boolean {
-  return process.env.BILLING_ENABLED === 'true' && Boolean(process.env.PESAPAL_SECRET_ARN)
+  return process.env.BILLING_ENABLED === 'true'
 }
 
 type OfficerAttribution = {
@@ -114,6 +128,10 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
 
   if (method === 'GET' && path === '/v1/billing/pesapal/ipn') {
     return handlePesapalIpn(event)
+  }
+
+  if (method === 'GET' && path === '/v1/me/memberships') {
+    return listMemberships(getJwtClaims(event))
   }
 
   if (path.startsWith('/v1/executive/')) {
@@ -158,8 +176,8 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
   }
 
   if (path.startsWith('/v1/admin/')) {
-    const companyId = getAdminCompanyId(event)
-    if (!companyId) return json(403, { error: 'Company administrator access is required' })
+    const companyId = await resolveAdminCompanyId(event)
+    if (!companyId) return json(403, { error: 'Company administrator access is required (select a company workspace if you administer several)' })
     const company = await database.send(new GetCommand({
       TableName: tableName,
       Key: { pk: `COMPANY#${companyId}`, sk: 'PROFILE' },
@@ -198,6 +216,9 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
     if (company.Item.status !== 'active') {
       return json(403, { error: 'This company workspace is inactive or suspended' })
     }
+    if (path === '/v1/admin/event-contract/versions' && method === 'GET') {
+      return listEventContractVersions(companyId, event.queryStringParameters?.cursor)
+    }
     if (path === '/v1/admin/event-contract' && method === 'GET') {
       return getContract(companyId)
     }
@@ -207,15 +228,28 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
     if (path === '/v1/admin/performance/combined' && method === 'POST') {
       return runBillablePresentation(companyId, () => getCombinedPerformance(companyId, event.body))
     }
-    if (path === '/v1/admin/performance' && method === 'GET') {
+    if (path === '/v1/admin/performance' && (method === 'GET' || method === 'POST')) {
       return runBillablePresentation(
         companyId,
-        () => getPerformance(companyId, event.queryStringParameters ?? {}),
+        async () => {
+          const request = readPerformanceRequest(event)
+          if (!request.ok) return request.response
+          return await getPerformance(companyId, request.parameters, undefined, 0, new Map(), request.locationGeometry)
+        },
       )
     }
     const leaderInvite = /^\/v1\/admin\/org-units\/([^/]+)\/leaders$/.exec(path)
     if (leaderInvite && method === 'POST') {
       return inviteOrganizationLeader(companyId, leaderInvite[1], event.body, getJwtClaims(event))
+    }
+    const leaderRemoval = /^\/v1\/admin\/org-units\/([^/]+)\/leaders\/([^/]+)$/.exec(path)
+    if (leaderRemoval && method === 'DELETE') {
+      return removeOrganizationLeader(
+        companyId,
+        leaderRemoval[1],
+        decodeURIComponent(leaderRemoval[2]),
+        getJwtClaims(event),
+      )
     }
     if (path.startsWith('/v1/admin/config/')) {
       return handleConfiguration(
@@ -256,14 +290,22 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
       if (method !== 'POST') return json(405, { error: 'Method not allowed' })
       return runBillablePresentation(
         scope.companyId,
-        () => getCombinedPerformance(scope.companyId, event.body, scope.orgUnitId, true),
+        () => getCombinedPerformance(scope.companyId, event.body, scope.orgUnitId),
       )
     }
-    if (method !== 'GET') return json(405, { error: 'Method not allowed' })
-    return runBillablePresentation(
-      scope.companyId,
-      () => getPerformance(scope.companyId, event.queryStringParameters ?? {}, scope.orgUnitId),
-    )
+    if (method !== 'GET' && method !== 'POST') return json(405, { error: 'Method not allowed' })
+    return runBillablePresentation(scope.companyId, async () => {
+      const request = readPerformanceRequest(event)
+      if (!request.ok) return request.response
+      return await getPerformance(
+        scope.companyId,
+        request.parameters,
+        scope.orgUnitId,
+        0,
+        new Map(),
+        request.locationGeometry,
+      )
+    })
   }
   if (path === '/v1/leader/products' && method === 'GET') {
     const scope = await resolveCompanyLeaderScope(event)
@@ -289,7 +331,7 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
     if (assignedUnit.Item?.active !== true) {
       return json(403, { error: 'Your assigned organization unit is inactive or unavailable' })
     }
-    return listConfiguration(scope.companyId, 'products', event.queryStringParameters?.cursor)
+    return listLeaderProducts(scope.companyId, await getUnitProductScope(scope.companyId, scope.orgUnitId))
   }
   if (path === '/v1/leader/targets' && (method === 'GET' || method === 'POST')) {
     const scope = await resolveCompanyLeaderScope(event)
@@ -316,14 +358,15 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
       return json(403, { error: 'Your assigned organization unit is inactive or unavailable' })
     }
     if (method === 'GET') {
-      const subject = getCompanyLeaderSubject(getJwtClaims(event))
-      if (!subject) return json(403, { error: 'Company leader access is required' })
+      const allowedUnitIds = new Set(getUnitSubtreeIds(
+        await loadOrganizationUnits(scope.companyId),
+        scope.orgUnitId,
+      ))
       return listLeaderTargets(
         scope.companyId,
-        scope.orgUnitId,
-        subject,
+        allowedUnitIds,
         event.queryStringParameters?.cursor,
-        typeof assignedUnit.Item.parentUnitId === 'string' ? assignedUnit.Item.parentUnitId : undefined,
+        await getUnitProductScope(scope.companyId, scope.orgUnitId),
       )
     }
     const parsed = parseBody(event.body)
@@ -363,14 +406,11 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
     }
     errors.push(...validateTarget(parsed.value))
     if (errors.length > 0) return json(400, { error: 'Invalid target request', details: [...new Set(errors)] })
-    const allowedProductIds = await getLeaderTargetProductScope(
-      scope.companyId,
-      typeof assignedUnit.Item.parentUnitId === 'string' ? assignedUnit.Item.parentUnitId : undefined,
-    )
+    const allowedProductIds = await getUnitProductScope(scope.companyId, scope.orgUnitId)
     const requestedProductIds = await getTargetProductIds(scope.companyId, parsed.value)
     if (!areTargetProductsEligible(requestedProductIds, allowedProductIds)) {
       return json(403, {
-        error: 'Targets may only use products that have an active target from your direct manager',
+        error: 'Targets may only use products assigned to your organization unit',
       })
     }
     const creator = getOfficerAttribution(getJwtClaims(event), scope.orgUnitId)
@@ -410,7 +450,7 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
     if (!parsed.ok) return parsed.response
     if (!isRecord(parsed.value)) return json(400, { error: 'Child unit request must be an object' })
     const errors: string[] = []
-    rejectUnknownKeys(parsed.value, ['name', 'type', 'jurisdiction'], 'organizationUnit', errors)
+    rejectUnknownKeys(parsed.value, ['name', 'type', 'jurisdiction', 'assignedProductIds'], 'organizationUnit', errors)
     const childUnit = {
       ...parsed.value,
       parentUnitId: scope.orgUnitId,
@@ -418,6 +458,36 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
     errors.push(...validateOrganizationUnit(childUnit))
     if (errors.length > 0) return json(400, { error: 'Invalid child unit request', details: [...new Set(errors)] })
     return createConfiguration(scope.companyId, 'org-units', JSON.stringify(childUnit))
+  }
+  const leaderUnitProducts = /^\/v1\/leader\/org-units\/([^/]+)\/products$/.exec(path)
+  if (leaderUnitProducts && method === 'PUT') {
+    const scope = await resolveCompanyLeaderScope(event)
+    if (!scope) return json(403, { error: 'Company leader access is required' })
+    const childUnitId = leaderUnitProducts[1]
+    if (!isResourceId(childUnitId)) return json(400, { error: 'A valid organization unit ID is required' })
+    const units = await loadOrganizationUnits(scope.companyId)
+    if (!units.some((unit) => unit.id === scope.orgUnitId && unit.active)) {
+      return json(403, { error: 'Your assigned organization unit is inactive or unavailable' })
+    }
+    const child = units.find((unit) => unit.id === childUnitId)
+    if (!child || !isActiveDirectChildUnit(units, scope.orgUnitId, childUnitId)) {
+      return json(403, { error: 'You may assign products only to an active unit directly beneath your assigned unit' })
+    }
+    const parsed = parseBody(event.body)
+    if (!parsed.ok) return parsed.response
+    if (!isRecord(parsed.value)) return json(400, { error: 'Product assignment must be an object' })
+    const errors: string[] = []
+    rejectUnknownKeys(parsed.value, ['assignedProductIds'], 'productAssignment', errors)
+    if (errors.length > 0 || !Array.isArray(parsed.value.assignedProductIds)) {
+      return json(400, { error: 'Invalid product assignment', details: errors.length ? errors : ['assignedProductIds must be an array'] })
+    }
+    return updateConfiguration(scope.companyId, 'org-units', childUnitId, JSON.stringify({
+      name: child.name,
+      type: child.type,
+      parentUnitId: child.parentUnitId,
+      ...(child.jurisdiction ? { jurisdiction: child.jurisdiction } : {}),
+      assignedProductIds: parsed.value.assignedProductIds,
+    }))
   }
   const leaderInvite = /^\/v1\/leader\/org-units\/([^/]+)\/leaders$/.exec(path)
   if (leaderInvite && method === 'POST') {
@@ -439,6 +509,23 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
       return json(403, { error: 'You may invite leaders only to an active unit directly beneath your assigned unit' })
     }
     return inviteOrganizationLeader(scope.companyId, childUnitId, event.body, getJwtClaims(event))
+  }
+  const leaderRemoval = /^\/v1\/leader\/org-units\/([^/]+)\/leaders\/([^/]+)$/.exec(path)
+  if (leaderRemoval && method === 'DELETE') {
+    const scope = await resolveCompanyLeaderScope(event)
+    if (!scope) return json(403, { error: 'Company leader access is required' })
+    const childUnitId = leaderRemoval[1]
+    if (!isResourceId(childUnitId)) return json(400, { error: 'A valid organization unit ID is required' })
+    const units = await loadOrganizationUnits(scope.companyId)
+    if (!isActiveDirectChildUnit(units, scope.orgUnitId, childUnitId)) {
+      return json(403, { error: 'You may remove leaders only from an active unit directly beneath your assigned unit' })
+    }
+    return removeOrganizationLeader(
+      scope.companyId,
+      childUnitId,
+      decodeURIComponent(leaderRemoval[2]),
+      getJwtClaims(event),
+    )
   }
   if ((path === '/v1/leader/org-units' || path === '/v1/leader/metrics') && method === 'GET') {
     const scope = await resolveCompanyLeaderScope(event)
@@ -464,13 +551,17 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
     if (assignedUnit.Item?.active !== true) {
       return json(403, { error: 'Your assigned organization unit is inactive or unavailable' })
     }
-    if (path === '/v1/leader/metrics') return listLeaderMetrics(scope.companyId)
+    if (path === '/v1/leader/metrics') {
+      return listLeaderMetrics(scope.companyId, await getUnitProductScope(scope.companyId, scope.orgUnitId))
+    }
     const units = await loadOrganizationUnits(scope.companyId)
     const allowedIds = new Set(getUnitSubtreeIds(units, scope.orgUnitId))
     const leadersByUnit = await loadLeaderContactsByUnit(scope.companyId)
+    const activeProductIds = await loadActiveProductIds(scope.companyId)
     return json(200, {
       assignedUnitId: scope.orgUnitId,
       items: units.filter((unit) => allowedIds.has(unit.id)).map((unit) => ({
+        assignedProductIds: [...getEffectiveProductScope(units, unit.id, activeProductIds)],
         id: unit.id,
         name: unit.name,
         type: unit.type,
@@ -1338,9 +1429,7 @@ async function runBillablePresentation(
 ): Promise<APIGatewayProxyResultV2> {
   const month = currentBillingMonth()
   const rates = await getBillingRatesForMonth(month)
-  if (!rates || !isBillingEnabled()) {
-    return json(503, { error: 'Juu billing rates and Pesapal payment setup must be configured before performance presentations are available' })
-  }
+  if (!rates || !isBillingEnabled()) return createResponse()
   const overdueInvoice = await findOverdueInvoice(companyId)
   if (overdueInvoice) {
     return json(402, {
@@ -1356,19 +1445,22 @@ async function runBillablePresentation(
     TableName: tableName,
     Key: { pk: `COMPANY#${companyId}`, sk: `BILLING#${month}` },
     UpdateExpression: [
-      'SET #ingestionRate = if_not_exists(#ingestionRate, :ingestionRate)',
-      '#presentationRate = if_not_exists(#presentationRate, :presentationRate)',
+      'SET #ingestionCalls = if_not_exists(#ingestionCalls, :zero),',
+      '#ingestionRate = if_not_exists(#ingestionRate, :ingestionRate),',
+      '#presentationRate = if_not_exists(#presentationRate, :presentationRate),',
       '#updatedAt = :updatedAt',
       'ADD #presentationCalls :one',
     ].join(' '),
     ConditionExpression: '(attribute_not_exists(#ingestionRate) OR #ingestionRate = :ingestionRate) AND (attribute_not_exists(#presentationRate) OR #presentationRate = :presentationRate)',
     ExpressionAttributeNames: {
+      '#ingestionCalls': 'ingestionCalls',
       '#ingestionRate': 'ingestionKesPer1000Cents',
       '#presentationRate': 'presentationKesPer1000Cents',
       '#presentationCalls': 'presentationCalls',
       '#updatedAt': 'updatedAt',
     },
     ExpressionAttributeValues: {
+      ':zero': 0,
       ':ingestionRate': rates.ingestionKesPer1000Cents,
       ':presentationRate': rates.presentationKesPer1000Cents,
       ':updatedAt': new Date().toISOString(),
@@ -1621,11 +1713,22 @@ async function createCompanyAndInviteAdmin(
     if (!parsed.ok) return parsed.response
     if (!isRecord(parsed.value)) return json(400, { error: 'Company request must be an object' })
     const errors: string[] = []
-    rejectUnknownKeys(parsed.value, ['companyName', 'adminEmail', 'adminName', 'adminPhoneNumber'], 'company', errors)
+    rejectUnknownKeys(parsed.value, ['companyName', 'adminEmail', 'adminName', 'adminPhoneNumber', 'existingUser'], 'company', errors)
     validateText(parsed.value.companyName, 'companyName', errors, 128)
     validateAdminEmail(parsed.value.adminEmail, errors)
+    if (parsed.value.existingUser !== undefined && typeof parsed.value.existingUser !== 'boolean') {
+      errors.push('company.existingUser must be a boolean')
+    }
     errors.push(...validateInviteeContact(parsed.value.adminName, parsed.value.adminPhoneNumber, 'adminName', 'adminPhoneNumber'))
     if (errors.length > 0) return json(400, { error: 'Invalid company request', details: errors })
+
+    const linkExisting = parsed.value.existingUser === true
+    let existingAdmin: { subject: string; groups: string[] } | undefined
+    if (linkExisting) {
+      const lookup = await lookupExistingUser((parsed.value.adminEmail as string).trim().toLowerCase())
+      if ('response' in lookup) return lookup.response
+      existingAdmin = lookup
+    }
 
     const companyId = randomUUID()
     const now = new Date().toISOString()
@@ -1677,11 +1780,30 @@ async function createCompanyAndInviteAdmin(
             ConditionExpression: 'attribute_not_exists(pk)',
           },
         },
+        ...(existingAdmin
+          ? [{
+            Put: {
+              TableName: tableName,
+              Item: adminMembershipItem(companyId, existingAdmin.subject, adminEmail, now),
+              ConditionExpression: 'attribute_not_exists(pk)',
+            },
+          }]
+          : []),
       ],
     }))
 
     try {
-      await createCognitoCompanyAdmin(companyId, adminEmail, adminName, adminPhoneNumber)
+      if (existingAdmin) {
+        if (!existingAdmin.groups.includes('CompanyAdmin')) {
+          await cognito.send(new AdminAddUserToGroupCommand({
+            UserPoolId: userPoolId,
+            Username: adminEmail,
+            GroupName: 'CompanyAdmin',
+          }))
+        }
+      } else {
+        await createCognitoCompanyAdmin(companyId, adminEmail, adminName, adminPhoneNumber)
+      }
     } catch (error) {
       try {
         await database.send(new TransactWriteCommand({
@@ -1689,6 +1811,9 @@ async function createCompanyAndInviteAdmin(
             { Delete: { TableName: tableName, Key: { pk: companyItem.pk, sk: companyItem.sk } } },
             { Delete: { TableName: tableName, Key: { pk: directoryItem.pk, sk: directoryItem.sk } } },
             { Delete: { TableName: tableName, Key: { pk: companyItem.pk, sk: auditKey } } },
+            ...(existingAdmin
+              ? [{ Delete: { TableName: tableName, Key: { pk: `ADMIN#${existingAdmin.subject}`, sk: `COMPANY#${companyId}` } } }]
+              : []),
           ],
         }))
       } catch (rollbackError) {
@@ -1697,13 +1822,19 @@ async function createCompanyAndInviteAdmin(
           'Company invitation failed and company rollback was incomplete',
         )
       }
+      if (cognitoErrorName(error) === 'UsernameExistsException') {
+        return json(409, { error: 'This email already has a Juu account. Choose "Existing Juu user" to link it without sending an invitation.' })
+      }
       throw error
     }
 
     return json(201, {
       company: { companyId, name: companyName, status: 'active', createdAt: now },
       invitedAdmin: adminEmail,
-      message: 'Company created and admin invitation sent',
+      linkedExistingUser: linkExisting,
+      message: linkExisting
+        ? 'Company created and existing Juu user linked as admin. No invitation email was sent.'
+        : 'Company created and admin invitation sent',
     })
   }
 
@@ -1719,8 +1850,11 @@ async function inviteCompanyAdmin(
     if (!parsed.ok) return parsed.response
     if (!isRecord(parsed.value)) return json(400, { error: 'Admin invitation must be an object' })
     const errors: string[] = []
-    rejectUnknownKeys(parsed.value, ['adminEmail', 'adminName', 'adminPhoneNumber'], 'invitation', errors)
+    rejectUnknownKeys(parsed.value, ['adminEmail', 'adminName', 'adminPhoneNumber', 'existingUser'], 'invitation', errors)
     validateAdminEmail(parsed.value.adminEmail, errors)
+    if (parsed.value.existingUser !== undefined && typeof parsed.value.existingUser !== 'boolean') {
+      errors.push('invitation.existingUser must be a boolean')
+    }
     errors.push(...validateInviteeContact(parsed.value.adminName, parsed.value.adminPhoneNumber, 'adminName', 'adminPhoneNumber'))
     if (errors.length > 0) return json(400, { error: 'Invalid admin invitation', details: errors })
 
@@ -1738,7 +1872,17 @@ async function inviteCompanyAdmin(
     const adminEmail = (parsed.value.adminEmail as string).trim().toLowerCase()
     const adminName = optionalContactValue(parsed.value.adminName)
     const adminPhoneNumber = optionalContactValue(parsed.value.adminPhoneNumber)
-    await createCognitoCompanyAdmin(companyId, adminEmail, adminName, adminPhoneNumber)
+    if (parsed.value.existingUser === true) {
+      return linkExistingCompanyAdmin(companyId, adminEmail, claims)
+    }
+    try {
+      await createCognitoCompanyAdmin(companyId, adminEmail, adminName, adminPhoneNumber)
+    } catch (error) {
+      if (cognitoErrorName(error) === 'UsernameExistsException') {
+        return json(409, { error: 'This email already has a Juu account. Choose "Existing Juu user" to link it without sending an invitation.' })
+      }
+      throw error
+    }
     const now = new Date().toISOString()
     const auditKey = `AUDIT#${now}#${randomUUID()}`
     try {
@@ -1767,6 +1911,79 @@ async function inviteCompanyAdmin(
     }
     return json(201, { companyId, invitedAdmin: adminEmail, message: 'Company admin invitation sent' })
   }
+
+async function linkExistingCompanyAdmin(
+  companyId: string,
+  email: string,
+  claims: unknown,
+): Promise<APIGatewayProxyResultV2> {
+  const existing = await lookupExistingUser(email)
+  if ('response' in existing) return existing.response
+  const now = new Date().toISOString()
+  try {
+    await database.send(new TransactWriteCommand({
+      TransactItems: [
+        {
+          Put: {
+            TableName: tableName,
+            Item: adminMembershipItem(companyId, existing.subject, email, now),
+            ConditionExpression: 'attribute_not_exists(pk)',
+          },
+        },
+        {
+          Put: {
+            TableName: tableName,
+            Item: createAuditItem(
+              companyId,
+              `AUDIT#${now}#${randomUUID()}`,
+              getAuditActor(claims),
+              'COMPANY_ADMIN_LINKED',
+              { adminEmail: email },
+              now,
+            ),
+            ConditionExpression: 'attribute_not_exists(pk)',
+          },
+        },
+      ],
+    }))
+  } catch (error) {
+    if (isConditionalConflict(error)) return json(409, { error: 'This person already administers this company' })
+    throw error
+  }
+  if (!existing.groups.includes('CompanyAdmin')) {
+    try {
+      await cognito.send(new AdminAddUserToGroupCommand({
+        UserPoolId: userPoolId,
+        Username: email,
+        GroupName: 'CompanyAdmin',
+      }))
+    } catch (error) {
+      await database.send(new DeleteCommand({
+        TableName: tableName,
+        Key: { pk: `ADMIN#${existing.subject}`, sk: `COMPANY#${companyId}` },
+      }))
+      throw error
+    }
+  }
+  return json(201, {
+    companyId,
+    invitedAdmin: email,
+    linkedExistingUser: true,
+    message: 'Existing Juu user linked as company admin. No invitation email was sent.',
+  })
+}
+
+function adminMembershipItem(companyId: string, subject: string, email: string, createdAt: string) {
+  return {
+    pk: `ADMIN#${subject}`,
+    sk: `COMPANY#${companyId}`,
+    kind: 'COMPANY_ADMIN_MEMBERSHIP',
+    companyId,
+    email,
+    subject,
+    createdAt,
+  }
+}
 
 async function updateCompanyStatus(
     companyId: string | undefined,
@@ -1990,6 +2207,59 @@ async function getContract(companyId: string): Promise<APIGatewayProxyResultV2> 
   return json(200, { contract: contract.Item.definition })
 }
 
+async function listEventContractVersions(
+  companyId: string,
+  cursor: string | undefined,
+): Promise<APIGatewayProxyResultV2> {
+  const prefix = 'CONTRACT#'
+  let exclusiveStartKey: Record<string, unknown> | undefined
+  if (cursor) {
+    let sortKey: string
+    try {
+      sortKey = Buffer.from(cursor, 'base64url').toString('utf8')
+    } catch {
+      return json(400, { error: 'Invalid event contract pagination cursor' })
+    }
+    if (!sortKey.startsWith(prefix) || sortKey === 'CONTRACT#ACTIVE') {
+      return json(400, { error: 'Invalid event contract pagination cursor' })
+    }
+    exclusiveStartKey = { pk: `COMPANY#${companyId}`, sk: sortKey }
+  }
+
+  const result = await database.send(new QueryCommand({
+    TableName: tableName,
+    KeyConditionExpression: '#pk = :pk AND begins_with(#sk, :prefix)',
+    FilterExpression: 'attribute_exists(#definition)',
+    ProjectionExpression: '#sk, #version, #definition',
+    ExpressionAttributeNames: {
+      '#pk': 'pk',
+      '#sk': 'sk',
+      '#version': 'version',
+      '#definition': 'definition',
+    },
+    ExpressionAttributeValues: {
+      ':pk': `COMPANY#${companyId}`,
+      ':prefix': prefix,
+    },
+    Limit: 50,
+    ExclusiveStartKey: exclusiveStartKey,
+  }))
+
+  const contracts = (result.Items ?? []).map((item) => {
+    if (typeof item.version !== 'number' || !isValidatedEventContract(item.definition)) {
+      throw new Error(`Stored event contract ${String(item.sk)} is invalid`)
+    }
+    return { version: item.version, contract: item.definition }
+  })
+  const lastKey = result.LastEvaluatedKey?.sk
+  return json(200, {
+    items: contracts,
+    ...(typeof lastKey === 'string' && lastKey !== 'CONTRACT#ACTIVE'
+      ? { nextCursor: Buffer.from(lastKey, 'utf8').toString('base64url') }
+      : {}),
+  })
+}
+
 async function putContract(
   companyId: string,
   body: string | undefined,
@@ -2075,7 +2345,7 @@ async function putContract(
 
 async function createIntegrationKey(companyId: string): Promise<APIGatewayProxyResultV2> {
   const integrationId = randomUUID()
-  const key = `uppy_live_${randomBytes(32).toString('base64url')}`
+  const key = `juu_live_${randomBytes(32).toString('base64url')}`
   const credentialHash = hashKey(key)
 
   await database.send(new TransactWriteCommand({
@@ -2139,12 +2409,144 @@ async function listIntegrationKeys(companyId: string): Promise<APIGatewayProxyRe
   return json(200, { integrationKeys: result.Items ?? [] })
 }
 
+function readPerformanceRequest(event: APIGatewayProxyEventV2):
+  | { ok: true; parameters: Record<string, string | undefined>; locationGeometry?: PerformanceGeometry }
+  | { ok: false; response: APIGatewayProxyResultV2 } {
+  if (event.requestContext.http.method === 'GET') {
+    return { ok: true, parameters: event.queryStringParameters ?? {} }
+  }
+  const parsed = parseBody(event.body, 1024 * 1024)
+  if (!parsed.ok) return parsed
+  if (!isRecord(parsed.value)) {
+    return { ok: false, response: json(400, { error: 'Performance request must be an object' }) }
+  }
+  const input = parsed.value
+  const allowedKeys = [
+    'metricId',
+    'from',
+    'to',
+    'bucket',
+    'productId',
+    'productIds',
+    'locationId',
+    'orgUnitId',
+    'referenceMetricId',
+    'referenceProductId',
+    'locationGeometry',
+  ]
+  const unknownKeys = Object.keys(input).filter((key) => !allowedKeys.includes(key))
+  if (unknownKeys.length) {
+    return { ok: false, response: json(400, { error: `Unknown performance request field: ${unknownKeys[0]}` }) }
+  }
+  const parameters: Record<string, string | undefined> = {}
+  for (const key of allowedKeys.filter((item) => item !== 'locationGeometry' && item !== 'productIds')) {
+    const value = input[key]
+    if (value !== undefined && typeof value !== 'string') {
+      return { ok: false, response: json(400, { error: `${key} must be a string` }) }
+    }
+    parameters[key] = value as string | undefined
+  }
+  if (input.productIds !== undefined) {
+    if (!Array.isArray(input.productIds) || input.productIds.length < 1 || input.productIds.length > 20 ||
+      input.productIds.some((item) => typeof item !== 'string' || !isResourceId(item))) {
+      return {
+        ok: false,
+        response: json(400, { error: 'productIds must contain between 1 and 20 valid Uppy product IDs' }),
+      }
+    }
+    parameters.productIds = [...new Set(input.productIds as string[])].join(',')
+  }
+  const geometryResult = readPerformanceGeometry(input.locationGeometry)
+  if (!geometryResult.ok) {
+    return { ok: false, response: json(400, { error: geometryResult.error }) }
+  }
+  return { ok: true, parameters, locationGeometry: geometryResult.geometry }
+}
+
+function validatePerformanceRange(
+  from: string,
+  to: string,
+  bucket: unknown,
+): string | undefined {
+  if (!isPerformanceBucket(bucket)) {
+    return 'bucket must be day, week, month, quarter, or year'
+  }
+  const maximumDays = bucket === 'day' ? 89 : 3652
+  if (Date.parse(`${to}T00:00:00.000Z`) - Date.parse(`${from}T00:00:00.000Z`) >
+    maximumDays * 24 * 60 * 60 * 1000) {
+    return bucket === 'day'
+      ? 'Daily performance reports are limited to 90 calendar days per request'
+      : 'Weekly, monthly, quarterly, and annual performance reports are limited to 10 years per request'
+  }
+  return undefined
+}
+
+function isPerformanceBucket(value: unknown): value is PerformanceBucket {
+  return value === 'day' || value === 'week' || value === 'month' ||
+    value === 'quarter' || value === 'year'
+}
+
+function readPerformanceGeometry(value: unknown):
+  | { ok: true; geometry?: PerformanceGeometry }
+  | { ok: false; error: string } {
+  if (value === undefined) return { ok: true }
+  if (!isRecord(value) || (value.type !== 'Polygon' && value.type !== 'MultiPolygon') ||
+    !Array.isArray(value.coordinates)) {
+    return { ok: false, error: 'locationGeometry must be a Polygon or MultiPolygon GeoJSON geometry' }
+  }
+  const rawPolygons = value.type === 'Polygon' ? [value.coordinates] : value.coordinates
+  if (!rawPolygons.length || rawPolygons.length > 2000) {
+    return { ok: false, error: 'locationGeometry must contain between 1 and 2,000 polygons' }
+  }
+  const polygons: Array<Array<Array<[number, number, ...number[]]>>> = []
+  let positionCount = 0
+  for (const rawPolygon of rawPolygons) {
+    if (!Array.isArray(rawPolygon) || !rawPolygon.length) {
+      return { ok: false, error: 'Every locationGeometry polygon must contain at least one ring' }
+    }
+    const rings: Array<Array<[number, number, ...number[]]>> = []
+    for (const rawRing of rawPolygon) {
+      if (!Array.isArray(rawRing) || rawRing.length < 4) {
+        return { ok: false, error: 'Every locationGeometry ring must contain at least four positions' }
+      }
+      const ring: Array<[number, number, ...number[]]> = []
+      for (const rawPosition of rawRing) {
+        if (!Array.isArray(rawPosition) || rawPosition.length < 2 ||
+          rawPosition.some((coordinate) => typeof coordinate !== 'number' || !Number.isFinite(coordinate)) ||
+          (rawPosition[0] as number) < -180 || (rawPosition[0] as number) > 180 ||
+          (rawPosition[1] as number) < -90 || (rawPosition[1] as number) > 90) {
+          return { ok: false, error: 'locationGeometry contains an invalid longitude/latitude position' }
+        }
+        ring.push(rawPosition as [number, number, ...number[]])
+        positionCount += 1
+        if (positionCount > 30000) {
+          return { ok: false, error: 'locationGeometry cannot contain more than 30,000 positions' }
+        }
+      }
+      const first = ring[0]
+      const last = ring[ring.length - 1]
+      if (first[0] !== last[0] || first[1] !== last[1]) {
+        return { ok: false, error: 'Every locationGeometry ring must be closed' }
+      }
+      rings.push(ring)
+    }
+    polygons.push(rings)
+  }
+  return {
+    ok: true,
+    geometry: value.type === 'Polygon'
+      ? { type: 'Polygon', coordinates: polygons[0] }
+      : { type: 'MultiPolygon', coordinates: polygons },
+  }
+}
+
 async function getPerformance(
   companyId: string,
   parameters: Record<string, string | undefined>,
   leaderRootId?: string,
   metricDepth = 0,
   eventCache: Map<string, PerformanceEvent[]> = new Map(),
+  locationGeometry?: PerformanceGeometry,
 ): Promise<APIGatewayProxyResultV2> {
   const metricId = parameters.metricId
   const from = parameters.from
@@ -2159,12 +2561,9 @@ async function getPerformance(
   if (!isDateOnly(from) || !isDateOnly(to) || from > to) {
     return json(400, { error: 'from and to must be valid YYYY-MM-DD dates with from on or before to' })
   }
-  if (Date.parse(`${to}T00:00:00.000Z`) - Date.parse(`${from}T00:00:00.000Z`) >
-    89 * 24 * 60 * 60 * 1000) {
-    return json(400, { error: 'Performance reports are limited to 90 calendar days per request' })
-  }
-  if (bucket !== 'day' && bucket !== 'week' && bucket !== 'month') {
-    return json(400, { error: 'bucket must be day, week, or month' })
+  const rangeError = validatePerformanceRange(from, to, bucket)
+  if (rangeError) {
+    return json(400, { error: rangeError })
   }
   const productId = parameters.productId
   const locationId = parameters.locationId
@@ -2183,6 +2582,13 @@ async function getPerformance(
   if (productId !== undefined && !isResourceId(productId)) {
     return json(400, { error: 'productId must be a valid Uppy product ID' })
   }
+  const productIds = parameters.productIds === undefined ? undefined : parameters.productIds.split(',')
+  if (productIds !== undefined) {
+    if (productId !== undefined) return json(400, { error: 'Use either productId or productIds, not both' })
+    if (productIds.length < 1 || productIds.length > 20 || productIds.some((item) => !isResourceId(item))) {
+      return json(400, { error: 'productIds must contain between 1 and 20 valid Uppy product IDs' })
+    }
+  }
   if (locationId !== undefined && !isResourceId(locationId)) {
     return json(400, { error: 'locationId must be a valid Uppy location ID' })
   }
@@ -2190,6 +2596,8 @@ async function getPerformance(
     return json(400, { error: 'orgUnitId must be a valid organization unit ID' })
   }
   let orgUnitIds: string[] | undefined
+  // Products visible in this report: only those assigned (through the cascade) to the unit being viewed.
+  let scopeProductIds: Set<string> | undefined
   if (leaderRootId || requestedUnitId) {
     const units = await loadOrganizationUnits(companyId)
     const rootId = leaderRootId ?? requestedUnitId
@@ -2200,6 +2608,11 @@ async function getPerformance(
       return json(403, { error: 'You cannot view performance outside your assigned organization unit' })
     }
     orgUnitIds = getUnitSubtreeIds(units, requestedUnitId ?? leaderRootId!)
+    scopeProductIds = await getUnitProductScope(companyId, requestedUnitId ?? leaderRootId!, units)
+    const requestedProducts = productIds ?? (productId ? [productId] : [])
+    if (requestedProducts.some((item) => !scopeProductIds!.has(item))) {
+      return json(403, { error: 'This product is not assigned to the selected organization unit' })
+    }
   }
 
   const metricResult = await database.send(new GetCommand({
@@ -2211,7 +2624,7 @@ async function getPerformance(
   if (metricItem.active !== true) return json(409, { error: 'Metric is inactive' })
 
   if (metricItem.calculation !== undefined) {
-    if (productId !== undefined) {
+    if (productId !== undefined || productIds !== undefined) {
       return json(400, { error: 'productId is not used for calculated metrics; their component products are part of the metric definition' })
     }
     if (!isMetricCalculation(metricItem.calculation) ||
@@ -2228,7 +2641,7 @@ async function getPerformance(
       productId: leftOperand.productId,
       locationId,
       orgUnitId: requestedUnitId,
-    }, leaderRootId, metricDepth + 1, eventCache)
+    }, leaderRootId, metricDepth + 1, eventCache, locationGeometry)
     if (typeof leftResponse === 'string') throw new Error('Metric component calculation returned an invalid response')
     if (leftResponse.statusCode !== 200) return leftResponse
     const leftReport = readPerformanceResponse(leftResponse)
@@ -2240,7 +2653,7 @@ async function getPerformance(
       productId: rightOperand.productId,
       locationId,
       orgUnitId: requestedUnitId,
-    }, leaderRootId, metricDepth + 1, eventCache)
+    }, leaderRootId, metricDepth + 1, eventCache, locationGeometry)
     if (typeof rightResponse === 'string') throw new Error('Metric component calculation returned an invalid response')
     if (rightResponse.statusCode !== 200) return rightResponse
     const rightReport = readPerformanceResponse(rightResponse)
@@ -2260,7 +2673,7 @@ async function getPerformance(
       report,
       referenceMetricId,
       referenceProductId,
-      { from, to, bucket, locationId, orgUnitId: requestedUnitId },
+      { from, to, bucket, locationId, orgUnitId: requestedUnitId, locationGeometry },
       leaderRootId,
       metricDepth,
       eventCache,
@@ -2298,8 +2711,10 @@ async function getPerformance(
     to,
     bucket: bucket as PerformanceBucket,
     productId,
+    productIds: productIds ?? (productId === undefined && scopeProductIds ? [...scopeProductIds] : undefined),
     locationId,
     orgUnitIds,
+    locationGeometry,
   })
   const cacheKey = `${from}:${to}`
   let events = eventCache.get(cacheKey)
@@ -2370,9 +2785,8 @@ async function getCombinedPerformance(
   companyId: string,
   body: string | undefined,
   leaderRootId?: string,
-  leaderRequest = false,
 ): Promise<APIGatewayProxyResultV2> {
-  const parsed = parseBody(body)
+  const parsed = parseBody(body, 1024 * 1024)
   if (!parsed.ok) return parsed.response
   if (!isRecord(parsed.value)) return json(400, { error: 'Combined performance request must be an object' })
   const input = parsed.value
@@ -2384,24 +2798,24 @@ async function getCombinedPerformance(
     !isDateOnly(from) || !isDateOnly(to) || from > to) {
     return json(400, { error: 'from and to must be valid YYYY-MM-DD dates with from on or before to' })
   }
-  if (Date.parse(`${to}T00:00:00.000Z`) - Date.parse(`${from}T00:00:00.000Z`) >
-    89 * 24 * 60 * 60 * 1000) {
-    return json(400, { error: 'Performance reports are limited to 90 calendar days per request' })
+  const rangeError = validatePerformanceRange(from, to, bucket)
+  if (rangeError) {
+    return json(400, { error: rangeError })
   }
-  if (bucket !== 'day' && bucket !== 'week' && bucket !== 'month') {
-    return json(400, { error: 'bucket must be day, week, or month' })
+  if (!isPerformanceBucket(bucket)) {
+    return json(400, { error: 'bucket must be day, week, month, quarter, or year' })
   }
   if (operator !== 'add' && operator !== 'subtract' && operator !== 'multiply' && operator !== 'divide') {
     return json(400, { error: 'operator must be add, subtract, multiply, or divide' })
-  }
-  if (leaderRequest && input.orgUnitId !== undefined) {
-    return json(400, { error: 'Leader combined reports always use the assigned organization scope' })
   }
   const requestedUnitId = input.orgUnitId
   if (requestedUnitId !== undefined &&
     (typeof requestedUnitId !== 'string' || !isResourceId(requestedUnitId))) {
     return json(400, { error: 'orgUnitId must be a valid organization unit ID' })
   }
+  const geometryResult = readPerformanceGeometry(input.locationGeometry)
+  if (!geometryResult.ok) return json(400, { error: geometryResult.error })
+  const locationGeometry = geometryResult.geometry
   const readSelections = (value: unknown, side: string) => {
     if (!Array.isArray(value) || value.length === 0 || value.length > 20) {
       return { error: `Each group must contain between 1 and 20 metric/product selections` }
@@ -2432,7 +2846,7 @@ async function getCombinedPerformance(
       to,
       bucket,
       ...(requestedUnitId ? { orgUnitId: requestedUnitId } : {}),
-    }, leaderRootId, 0, eventCache)
+    }, leaderRootId, 0, eventCache, locationGeometry)
     if (typeof response === 'string') throw new Error('Combined metric calculation returned an invalid response')
     if (response.statusCode !== 200) return response
     reports.push(readPerformanceResponse(response))
@@ -2462,6 +2876,7 @@ async function comparePerformanceWithReference(
     bucket: string
     locationId?: string
     orgUnitId?: string
+    locationGeometry?: PerformanceGeometry
   },
   leaderRootId: string | undefined,
   metricDepth: number,
@@ -2475,7 +2890,7 @@ async function comparePerformanceWithReference(
     productId: referenceProductId,
     locationId: options.locationId,
     orgUnitId: options.orgUnitId,
-  }, leaderRootId, metricDepth + 1, eventCache)
+  }, leaderRootId, metricDepth + 1, eventCache, options.locationGeometry)
   if (typeof referenceResponse === 'string') throw new Error('Reference metric calculation returned an invalid response')
   if (referenceResponse.statusCode !== 200) return referenceResponse
   const referenceReport = readPerformanceResponse(referenceResponse)
@@ -2550,11 +2965,50 @@ async function loadOrganizationUnits(companyId: string): Promise<OrganizationUni
         parentUnitId: typeof item.parentUnitId === 'string' ? item.parentUnitId : undefined,
         active: item.active === true,
         ...(item.jurisdiction ? { jurisdiction: item.jurisdiction } : {}),
+        assignedProductIds: Array.isArray(item.assignedProductIds)
+          ? item.assignedProductIds.filter((id): id is string => typeof id === 'string')
+          : [],
       })
     }
     exclusiveStartKey = result.LastEvaluatedKey
   } while (exclusiveStartKey)
   return units
+}
+
+async function loadActiveProductIds(companyId: string): Promise<Set<string>> {
+  const productIds = new Set<string>()
+  let exclusiveStartKey: Record<string, unknown> | undefined
+  do {
+    const result = await database.send(new QueryCommand({
+      TableName: tableName,
+      KeyConditionExpression: 'pk = :pk AND begins_with(sk, :prefix)',
+      ExpressionAttributeValues: {
+        ':pk': `COMPANY#${companyId}`,
+        ':prefix': configPrefix('products'),
+      },
+      ProjectionExpression: '#id, #active',
+      ExpressionAttributeNames: { '#id': 'id', '#active': 'active' },
+      ExclusiveStartKey: exclusiveStartKey,
+    }))
+    for (const product of result.Items ?? []) {
+      if (typeof product.id === 'string' && product.active === true) productIds.add(product.id)
+    }
+    exclusiveStartKey = result.LastEvaluatedKey
+  } while (exclusiveStartKey)
+  return productIds
+}
+
+// Products a unit may work with: its own assignment narrowed by every ancestor.
+async function getUnitProductScope(
+  companyId: string,
+  unitId: string,
+  units?: OrganizationUnit[],
+): Promise<Set<string>> {
+  return getEffectiveProductScope(
+    units ?? await loadOrganizationUnits(companyId),
+    unitId,
+    await loadActiveProductIds(companyId),
+  )
 }
 
 async function loadLeaderContactsByUnit(
@@ -2593,7 +3047,7 @@ async function loadLeaderContactsByUnit(
   return leadersByUnit
 }
 
-async function listLeaderMetrics(companyId: string): Promise<APIGatewayProxyResultV2> {
+async function listLeaderMetrics(companyId: string, productScope: Set<string>): Promise<APIGatewayProxyResultV2> {
   const result = await database.send(new QueryCommand({
     TableName: tableName,
     KeyConditionExpression: 'pk = :pk AND begins_with(sk, :prefix)',
@@ -2602,8 +3056,59 @@ async function listLeaderMetrics(companyId: string): Promise<APIGatewayProxyResu
       ':prefix': configPrefix('metrics'),
     },
   }))
+  const activeProductIds = new Set<string>()
+  let productStartKey: Record<string, unknown> | undefined
+  do {
+    const products = await database.send(new QueryCommand({
+      TableName: tableName,
+      KeyConditionExpression: 'pk = :pk AND begins_with(sk, :prefix)',
+      ExpressionAttributeValues: {
+        ':pk': `COMPANY#${companyId}`,
+        ':prefix': configPrefix('products'),
+      },
+      ProjectionExpression: '#id, #active',
+      ExpressionAttributeNames: { '#id': 'id', '#active': 'active' },
+      ExclusiveStartKey: productStartKey,
+    }))
+    for (const product of products.Items ?? []) {
+      if (typeof product.id === 'string' && product.active === true) activeProductIds.add(product.id)
+    }
+    productStartKey = products.LastEvaluatedKey
+  } while (productStartKey)
+
+  // Event types serving only deactivated products are hidden together with their metrics.
+  const hiddenEventTypes = new Set<string>()
+  const activeContract = await database.send(new GetCommand({
+    TableName: tableName,
+    Key: { pk: `COMPANY#${companyId}`, sk: 'CONTRACT#ACTIVE' },
+  }))
+  if (activeContract.Item) {
+    const contract = await database.send(new GetCommand({
+      TableName: tableName,
+      Key: { pk: `COMPANY#${companyId}`, sk: `CONTRACT#${activeContract.Item.version}` },
+    }))
+    const eventTypes = isRecord(contract.Item?.definition) && Array.isArray(contract.Item.definition.eventTypes)
+      ? contract.Item.definition.eventTypes
+      : []
+    for (const eventType of eventTypes) {
+      if (isRecord(eventType) && typeof eventType.key === 'string' && Array.isArray(eventType.productIds) &&
+        eventType.productIds.length > 0 && !eventType.productIds.some((id) => activeProductIds.has(String(id)) && productScope.has(String(id)))) {
+        hiddenEventTypes.add(eventType.key)
+      }
+    }
+  }
+  const visible = (item: Record<string, unknown>) => {
+    if (item.active !== true) return false
+    if (typeof item.productId === 'string' && !productScope.has(item.productId)) return false
+    if (isRecord(item.calculation) && Array.isArray(item.calculation.operands)) {
+      return item.calculation.operands.every((operand) =>
+        isRecord(operand) && typeof operand.productId === 'string' &&
+          activeProductIds.has(operand.productId) && productScope.has(operand.productId))
+    }
+    return typeof item.eventType !== 'string' || !hiddenEventTypes.has(item.eventType)
+  }
   return json(200, {
-    items: (result.Items ?? []).filter((item) => item.active === true).map(toPublicConfiguration),
+    items: (result.Items ?? []).filter(visible).map(toPublicConfiguration),
   })
 }
 
@@ -2624,15 +3129,47 @@ async function inviteOrganizationLeader(
   if (!parsed.ok) return parsed.response
   if (!isRecord(parsed.value)) return json(400, { error: 'Leader invitation must be an object' })
   const errors: string[] = []
-  rejectUnknownKeys(parsed.value, ['leaderEmail', 'leaderName', 'leaderPhoneNumber'], 'invitation', errors)
+  rejectUnknownKeys(parsed.value, ['leaderEmail', 'leaderName', 'leaderPhoneNumber', 'existingUser'], 'invitation', errors)
   validateAdminEmail(parsed.value.leaderEmail, errors)
+  if (parsed.value.existingUser !== undefined && typeof parsed.value.existingUser !== 'boolean') {
+    errors.push('invitation.existingUser must be a boolean')
+  }
   errors.push(...validateInviteeContact(parsed.value.leaderName, parsed.value.leaderPhoneNumber, 'leaderName', 'leaderPhoneNumber'))
   if (errors.length > 0) return json(400, { error: 'Invalid leader invitation', details: errors })
 
   const email = (parsed.value.leaderEmail as string).trim().toLowerCase()
   const name = optionalContactValue(parsed.value.leaderName)
   const phoneNumber = optionalContactValue(parsed.value.leaderPhoneNumber)
-  const subject = await createCognitoCompanyLeader(companyId, email, name, phoneNumber)
+  const linkedExistingUser = parsed.value.existingUser === true
+  let subject: string
+  let addedToLeaderGroup = false
+  if (linkedExistingUser) {
+    const existing = await lookupExistingUser(email)
+    if ('response' in existing) return existing.response
+    subject = existing.subject
+    if (!existing.groups.includes('CompanyLeader')) {
+      await cognito.send(new AdminAddUserToGroupCommand({
+        UserPoolId: userPoolId,
+        Username: email,
+        GroupName: 'CompanyLeader',
+      }))
+      addedToLeaderGroup = true
+    }
+  } else {
+    try {
+      subject = await createCognitoCompanyLeader(companyId, email, name, phoneNumber)
+    } catch (error) {
+      const cognitoName = cognitoErrorName(error)
+      console.error('Leader invitation Cognito failure', error)
+      if (cognitoName === 'UsernameExistsException') {
+        return json(409, { error: 'This email already has a Juu account. Choose "Existing Juu user" to link it without sending an invitation.' })
+      }
+      if (cognitoName === 'InvalidParameterException') {
+        return json(400, { error: 'Cognito rejected the leader details. Check the email and phone number (E.164, e.g. +254700000000).' })
+      }
+      throw error
+    }
+  }
   const now = new Date().toISOString()
   const auditKey = `AUDIT#${now}#${randomUUID()}`
   try {
@@ -2643,7 +3180,7 @@ async function inviteOrganizationLeader(
             TableName: tableName,
             Item: {
               pk: `COMPANY#${companyId}`,
-              sk: `LEADER#${encodeURIComponent(email)}`,
+              sk: `LEADER#${encodeURIComponent(email)}#${orgUnitId}`,
               kind: 'COMPANY_LEADER',
               email,
               ...(name ? { name } : {}),
@@ -2660,7 +3197,7 @@ async function inviteOrganizationLeader(
             TableName: tableName,
             Item: {
               pk: `LEADER#${subject}`,
-              sk: 'ASSIGNMENT',
+              sk: leaderAssignmentSortKey(companyId, orgUnitId),
               kind: 'COMPANY_LEADER_ASSIGNMENT',
               companyId,
               orgUnitId,
@@ -2690,14 +3227,178 @@ async function inviteOrganizationLeader(
     }))
   } catch (error) {
     try {
-      await cognito.send(new AdminDeleteUserCommand({ UserPoolId: userPoolId, Username: email }))
+      if (!linkedExistingUser) {
+        await cognito.send(new AdminDeleteUserCommand({ UserPoolId: userPoolId, Username: email }))
+      } else if (addedToLeaderGroup) {
+        await cognito.send(new AdminRemoveUserFromGroupCommand({
+          UserPoolId: userPoolId,
+          Username: email,
+          GroupName: 'CompanyLeader',
+        }))
+      }
     } catch (rollbackError) {
       throw new AggregateError([error, rollbackError], 'Leader invitation failed and Cognito rollback was incomplete')
     }
-    if (isConditionalConflict(error)) return json(409, { error: 'This leader already has a company assignment' })
+    if (isConditionalConflict(error)) return json(409, { error: 'This person already leads this unit' })
     throw error
   }
-  return json(201, { invitedLeader: email, orgUnitId, message: 'Team leader invitation sent' })
+  return json(201, {
+    invitedLeader: email,
+    orgUnitId,
+    linkedExistingUser,
+    message: linkedExistingUser
+      ? 'Existing Juu user linked as team leader. No invitation email was sent; they can switch to this workspace after signing in.'
+      : 'Team leader invitation sent',
+  })
+}
+
+function cognitoErrorName(error: unknown): string {
+  return typeof error === 'object' && error !== null && 'name' in error ? String(error.name) : ''
+}
+
+async function lookupExistingUser(
+  email: string,
+): Promise<{ subject: string; groups: string[] } | { response: APIGatewayProxyResultV2 }> {
+  let existing
+  try {
+    existing = await cognito.send(new AdminGetUserCommand({ UserPoolId: userPoolId, Username: email }))
+  } catch (error) {
+    if (cognitoErrorName(error) === 'UserNotFoundException') {
+      return { response: json(404, { error: 'No Juu account exists for this email. Send an invitation instead.' }) }
+    }
+    throw error
+  }
+  const subject = existing.UserAttributes?.find((attribute) => attribute.Name === 'sub')?.Value
+  if (!subject || !/^[0-9a-f-]{36}$/i.test(subject)) {
+    throw new Error('Cognito did not return a valid subject for the existing user')
+  }
+  const groups = await cognito.send(new AdminListGroupsForUserCommand({ UserPoolId: userPoolId, Username: email }))
+  const groupNames = (groups.Groups ?? []).flatMap((group) => group.GroupName ? [group.GroupName] : [])
+  if (groupNames.includes('UppyExecutive')) {
+    return { response: json(409, { error: 'This email belongs to an Uppy executive and cannot be linked to a company. Use a different email address.' }) }
+  }
+  return { subject, groups: groupNames }
+}
+
+async function removeOrganizationLeader(
+  companyId: string,
+  orgUnitId: string,
+  rawEmail: string,
+  claims: unknown,
+): Promise<APIGatewayProxyResultV2> {
+  if (!isResourceId(orgUnitId)) return json(400, { error: 'A valid organization unit ID is required' })
+  const email = rawEmail.trim().toLowerCase()
+  if (!email) return json(400, { error: 'A leader email is required' })
+  const candidateKeys = [
+    `LEADER#${encodeURIComponent(email)}#${orgUnitId}`,
+    `LEADER#${encodeURIComponent(email)}`,
+  ]
+  let record: Record<string, unknown> | undefined
+  let recordKey = ''
+  for (const sk of candidateKeys) {
+    const found = await database.send(new GetCommand({
+      TableName: tableName,
+      Key: { pk: `COMPANY#${companyId}`, sk },
+      ConsistentRead: true,
+    }))
+    if (found.Item?.kind === 'COMPANY_LEADER' && found.Item.orgUnitId === orgUnitId) {
+      record = found.Item
+      recordKey = sk
+      break
+    }
+  }
+  if (!record || typeof record.subject !== 'string') {
+    return json(404, { error: 'This person is not a leader of this unit' })
+  }
+  const subject = record.subject
+
+  const assignments = await listLeaderAssignments(subject)
+  const target = assignments.find((assignment) =>
+    assignment.companyId === companyId && assignment.orgUnitId === orgUnitId)
+  const now = new Date().toISOString()
+  await database.send(new TransactWriteCommand({
+    TransactItems: [
+      { Delete: { TableName: tableName, Key: { pk: `COMPANY#${companyId}`, sk: recordKey } } },
+      ...(target
+        ? [{ Delete: { TableName: tableName, Key: { pk: `LEADER#${subject}`, sk: target.sortKey } } }]
+        : []),
+      {
+        Put: {
+          TableName: tableName,
+          Item: createAuditItem(
+            companyId,
+            `AUDIT#${now}#${randomUUID()}`,
+            getAuditActor(claims),
+            'COMPANY_LEADER_REMOVED',
+            { email, orgUnitId, subject },
+            now,
+          ),
+          ConditionExpression: 'attribute_not_exists(pk)',
+        },
+      },
+    ],
+  }))
+
+  const remaining = assignments.filter((assignment) => assignment !== target)
+  if (remaining.length === 0) {
+    try {
+      await cognito.send(new AdminRemoveUserFromGroupCommand({
+        UserPoolId: userPoolId,
+        Username: email,
+        GroupName: 'CompanyLeader',
+      }))
+    } catch (error) {
+      if (cognitoErrorName(error) !== 'UserNotFoundException') throw error
+    }
+  }
+  return json(200, { removedLeader: email, orgUnitId, message: 'Team leader removed from this unit' })
+}
+
+async function listMemberships(claims: unknown): Promise<APIGatewayProxyResultV2> {
+  const groups = getJwtGroups(claims)
+  const subject = getJwtSubject(claims)
+  const companyNames = new Map<string, string | undefined>()
+  const companyName = async (companyId: string): Promise<string | undefined> => {
+    if (!companyNames.has(companyId)) {
+      const profile = await database.send(new GetCommand({
+        TableName: tableName,
+        Key: { pk: `COMPANY#${companyId}`, sk: 'PROFILE' },
+        ProjectionExpression: '#name',
+        ExpressionAttributeNames: { '#name': 'name' },
+      }))
+      companyNames.set(companyId, typeof profile.Item?.name === 'string' ? profile.Item.name : undefined)
+    }
+    return companyNames.get(companyId)
+  }
+
+  const memberships: Array<Record<string, string>> = []
+  if (groups.includes('CompanyAdmin')) {
+    for (const companyId of await listAdminCompanyIds(claims)) {
+      const name = await companyName(companyId)
+      if (name) memberships.push({ role: 'company-admin', companyId, companyName: name })
+    }
+  }
+  if (subject && groups.includes('CompanyLeader')) {
+    for (const assignment of await listLeaderAssignments(subject)) {
+      const name = await companyName(assignment.companyId)
+      if (!name) continue
+      const unit = await database.send(new GetCommand({
+        TableName: tableName,
+        Key: { pk: `COMPANY#${assignment.companyId}`, sk: configSortKey('org-units', assignment.orgUnitId) },
+        ProjectionExpression: '#name, #active',
+        ExpressionAttributeNames: { '#name': 'name', '#active': 'active' },
+      }))
+      if (unit.Item?.active !== true || typeof unit.Item.name !== 'string') continue
+      memberships.push({
+        role: 'company-leader',
+        companyId: assignment.companyId,
+        companyName: name,
+        orgUnitId: assignment.orgUnitId,
+        orgUnitName: unit.Item.name,
+      })
+    }
+  }
+  return json(200, { memberships })
 }
 
 async function revokeIntegrationKey(
@@ -2832,12 +3533,26 @@ async function ingestEvent(event: APIGatewayProxyEventV2): Promise<APIGatewayPro
     if (!unit.Item || unit.Item.active !== true) {
       return json(422, { error: 'orgUnitId must refer to an active organization unit in this company' })
     }
+    if (!(await getUnitProductScope(companyId, partnerEvent.orgUnitId)).has(partnerEvent.productId)) {
+      return json(422, { error: 'productId is not assigned to this organization unit' })
+    }
+  }
+  // One integration serves every team: with no orgUnitId, GPS places the event in the deepest unit whose jurisdiction contains it.
+  let attributedOrgUnitId: string | undefined
+  if (!partnerEvent.orgUnitId && partnerEvent.location) {
+    attributedOrgUnitId = attributeUnitByPoint(
+      await loadOrganizationUnits(companyId),
+      await loadActiveProductIds(companyId),
+      partnerEvent.productId,
+      partnerEvent.location,
+      kenyaContainsPoint,
+    )
   }
 
   const billingMonth = currentBillingMonth()
   const billingRates = await getBillingRatesForMonth(billingMonth)
   if (!billingRates || !isBillingEnabled()) {
-    return json(503, { error: 'Juu billing rates and Pesapal payment setup must be configured before event ingestion is available' })
+    return json(503, { error: 'Juu billing rates and billing activation must be configured before event ingestion is available' })
   }
   const overdueInvoice = await findOverdueInvoice(companyId)
   if (overdueInvoice) {
@@ -2873,6 +3588,7 @@ async function ingestEvent(event: APIGatewayProxyEventV2): Promise<APIGatewayPro
               sk: `EVENT#${occurredAt}#${partnerEvent.eventId}`,
               kind: 'PARTNER_EVENT',
               ...partnerEvent,
+              ...(attributedOrgUnitId ? { orgUnitId: attributedOrgUnitId, orgUnitSource: 'gps' } : {}),
               occurredAt,
               receivedAt: new Date().toISOString(),
             },
@@ -2883,16 +3599,16 @@ async function ingestEvent(event: APIGatewayProxyEventV2): Promise<APIGatewayPro
             TableName: tableName,
             Key: billingKey,
             UpdateExpression: [
-              'SET #ingestionRate = if_not_exists(#ingestionRate, :ingestionRate)',
-              '#presentationRate = if_not_exists(#presentationRate, :presentationRate)',
+              'SET #ingestionRate = if_not_exists(#ingestionRate, :ingestionRate),',
+              '#presentationRate = if_not_exists(#presentationRate, :presentationRate),',
               '#updatedAt = :updatedAt',
               'ADD #ingestionCalls :one',
             ].join(' '),
             ConditionExpression: '(attribute_not_exists(#ingestionRate) OR #ingestionRate = :ingestionRate) AND (attribute_not_exists(#presentationRate) OR #presentationRate = :presentationRate)',
             ExpressionAttributeNames: {
+              '#ingestionCalls': 'ingestionCalls',
               '#ingestionRate': 'ingestionKesPer1000Cents',
               '#presentationRate': 'presentationKesPer1000Cents',
-              '#ingestionCalls': 'ingestionCalls',
               '#updatedAt': 'updatedAt',
             },
             ExpressionAttributeValues: {
@@ -2912,7 +3628,11 @@ async function ingestEvent(event: APIGatewayProxyEventV2): Promise<APIGatewayPro
     throw error
   }
 
-  return json(202, { accepted: true, eventId: partnerEvent.eventId })
+  return json(202, {
+    accepted: true,
+    eventId: partnerEvent.eventId,
+    ...(attributedOrgUnitId ? { attributedOrgUnitId } : {}),
+  })
 }
 
 async function handleConfiguration(
@@ -2923,6 +3643,13 @@ async function handleConfiguration(
   body: string | undefined,
   claims: unknown,
 ): Promise<APIGatewayProxyResultV2> {
+  const permanentProductDelete = /^\/v1\/admin\/config\/products\/([^/]+)\/permanent$/.exec(path)
+  if (permanentProductDelete) {
+    if (method !== 'DELETE') return json(405, { error: 'Method not allowed for permanent product deletion' })
+    if (!isResourceId(permanentProductDelete[1])) return json(400, { error: 'A valid product ID is required' })
+    return deleteInactiveProduct(companyId, permanentProductDelete[1])
+  }
+
   const match = /^\/v1\/admin\/config\/([^/]+)(?:\/([^/]+))?$/.exec(path)
   if (!match || !isConfigurationResource(match[1])) {
     return json(404, { error: 'Configuration route not found' })
@@ -3013,8 +3740,11 @@ async function listConfiguration(
   const items = (result.Items ?? []).map(toPublicConfiguration)
   if (resource === 'org-units') {
     const leadersByUnit = await loadLeaderContactsByUnit(companyId)
+    const units = await loadOrganizationUnits(companyId)
+    const activeProductIds = await loadActiveProductIds(companyId)
     for (const item of items) {
       if (typeof item.id === 'string') {
+        item.assignedProductIds = [...getEffectiveProductScope(units, item.id, activeProductIds)]
         const contacts = leadersByUnit.get(item.id) ?? []
         item.leaders = contacts.map((contact) => contact.email)
         item.leaderContacts = contacts
@@ -3032,12 +3762,218 @@ async function listConfiguration(
   })
 }
 
+async function listAllCompanyItems(
+  companyId: string,
+  prefix: string,
+): Promise<Array<Record<string, unknown>>> {
+  const items: Array<Record<string, unknown>> = []
+  let exclusiveStartKey: Record<string, unknown> | undefined
+  do {
+    const result = await database.send(new QueryCommand({
+      TableName: tableName,
+      KeyConditionExpression: '#pk = :pk AND begins_with(#sk, :prefix)',
+      ExpressionAttributeNames: { '#pk': 'pk', '#sk': 'sk' },
+      ExpressionAttributeValues: { ':pk': `COMPANY#${companyId}`, ':prefix': prefix },
+      Limit: 100,
+      ExclusiveStartKey: exclusiveStartKey,
+    }))
+    items.push(...(result.Items ?? []))
+    exclusiveStartKey = result.LastEvaluatedKey
+  } while (exclusiveStartKey)
+  return items
+}
+
+async function deleteInactiveProduct(
+  companyId: string,
+  productId: string,
+): Promise<APIGatewayProxyResultV2> {
+  const productKey = { pk: `COMPANY#${companyId}`, sk: configSortKey('products', productId) }
+  const productResult = await database.send(new GetCommand({
+    TableName: tableName,
+    Key: productKey,
+  }))
+  const product = productResult.Item
+  if (!product || product.resource !== 'products') {
+    return json(404, { error: 'Product not found' })
+  }
+  if (product.active !== false) {
+    return json(409, { error: 'Only inactive products can be permanently deleted' })
+  }
+  if (typeof product.name !== 'string' || typeof product.revision !== 'number') {
+    throw new Error(`Inactive product ${productId} is malformed`)
+  }
+
+  const [productItems, metricItems, targetItems, unitItems, contractItems] = await Promise.all([
+    listAllCompanyItems(companyId, configPrefix('products')),
+    listAllCompanyItems(companyId, configPrefix('metrics')),
+    listAllCompanyItems(companyId, configPrefix('targets')),
+    listAllCompanyItems(companyId, configPrefix('org-units')),
+    listAllCompanyItems(companyId, 'CONTRACT#'),
+  ])
+  const existingProductIds = new Set(productItems
+    .filter((item) => item.id !== productId && typeof item.id === 'string')
+    .map((item) => item.id as string))
+  const metrics = metricItems.map((item) => {
+    const metric = toPublicConfiguration(item)
+    if (!isDeletableMetric(metric)) throw new Error('Stored metric configuration is malformed')
+    return metric
+  })
+  const contracts = contractItems.flatMap((item): EventContract[] => {
+    if (item.definition === undefined) return []
+    if (typeof item.version !== 'number' || !isValidatedEventContract(item.definition)) {
+      throw new Error(`Stored event contract ${String(item.sk)} is invalid`)
+    }
+    return [item.definition]
+  })
+  const deletedMetricIds = metricsToDeleteWithProduct(productId, existingProductIds, metrics, contracts)
+  const targetsToDelete = targetItems.filter((item) =>
+    item.productId === productId ||
+    item.referenceProductId === productId ||
+    typeof item.metricId === 'string' && deletedMetricIds.has(item.metricId) ||
+    typeof item.referenceMetricId === 'string' && deletedMetricIds.has(item.referenceMetricId))
+  const unitsToUpdate = unitItems.filter((item) =>
+    Array.isArray(item.assignedProductIds) && item.assignedProductIds.includes(productId))
+
+  const activeResult = await database.send(new GetCommand({
+    TableName: tableName,
+    Key: { pk: `COMPANY#${companyId}`, sk: 'CONTRACT#ACTIVE' },
+  }))
+  let activeContractUpdate: EventContract | undefined
+  let removeActiveContract = false
+  if (activeResult.Item) {
+    const activeVersion = activeResult.Item.version
+    if (typeof activeVersion !== 'number') throw new Error('Active event contract version is malformed')
+    const activeContract = contracts.find((contract) => contract.version === activeVersion)
+    if (!activeContract) throw new Error(`Active event contract ${activeVersion} is missing`)
+    const candidate = contractAfterProductDeletion(activeContract, productId, existingProductIds)
+    if (!candidate) {
+      removeActiveContract = true
+    } else if (JSON.stringify(candidate.eventTypes) !== JSON.stringify(activeContract.eventTypes)) {
+      activeContractUpdate = { ...candidate, version: activeVersion + 1 }
+    }
+  }
+
+  const transactionItems: NonNullable<TransactWriteCommandInput['TransactItems']> = [{
+    Delete: {
+      TableName: tableName,
+      Key: productKey,
+      ConditionExpression: 'attribute_exists(pk) AND #resource = :products AND #active = :inactive AND #revision = :revision',
+      ExpressionAttributeNames: { '#resource': 'resource', '#active': 'active', '#revision': 'revision' },
+      ExpressionAttributeValues: {
+        ':products': 'products',
+        ':inactive': false,
+        ':revision': product.revision,
+      },
+    },
+  }]
+  for (const metric of metrics) {
+    if (!deletedMetricIds.has(String(metric.id))) continue
+    transactionItems.push({
+      Delete: {
+        TableName: tableName,
+        Key: { pk: `COMPANY#${companyId}`, sk: configSortKey('metrics', String(metric.id)) },
+        ConditionExpression: 'attribute_exists(pk)',
+      },
+    })
+  }
+  for (const target of targetsToDelete) {
+    transactionItems.push({
+      Delete: {
+        TableName: tableName,
+        Key: { pk: `COMPANY#${companyId}`, sk: configSortKey('targets', String(target.id)) },
+        ConditionExpression: 'attribute_exists(pk)',
+      },
+    })
+  }
+  for (const unit of unitsToUpdate) {
+    if (typeof unit.id !== 'string' || typeof unit.revision !== 'number') {
+      throw new Error('Organization unit referencing the product is malformed')
+    }
+    transactionItems.push({
+      Put: {
+        TableName: tableName,
+        Item: {
+          ...unit,
+          assignedProductIds: (unit.assignedProductIds as string[]).filter((id) => id !== productId),
+          revision: unit.revision + 1,
+          updatedAt: new Date().toISOString(),
+        },
+        ConditionExpression: 'attribute_exists(pk) AND revision = :revision',
+        ExpressionAttributeValues: { ':revision': unit.revision },
+      },
+    })
+  }
+  if (activeContractUpdate && activeResult.Item) {
+    transactionItems.push({
+      Put: {
+        TableName: tableName,
+        Item: {
+          pk: `COMPANY#${companyId}`,
+          sk: `CONTRACT#${activeContractUpdate.version}`,
+          kind: 'EVENT_CONTRACT',
+          version: activeContractUpdate.version,
+          definition: activeContractUpdate,
+          createdAt: new Date().toISOString(),
+        },
+        ConditionExpression: 'attribute_not_exists(pk)',
+      },
+    }, {
+      Update: {
+        TableName: tableName,
+        Key: { pk: `COMPANY#${companyId}`, sk: 'CONTRACT#ACTIVE' },
+        UpdateExpression: 'SET #version = :version',
+        ConditionExpression: '#version = :previousVersion',
+        ExpressionAttributeNames: { '#version': 'version' },
+        ExpressionAttributeValues: {
+          ':version': activeContractUpdate.version,
+          ':previousVersion': activeResult.Item.version,
+        },
+      },
+    })
+  } else if (removeActiveContract && activeResult.Item) {
+    transactionItems.push({
+      Delete: {
+        TableName: tableName,
+        Key: { pk: `COMPANY#${companyId}`, sk: 'CONTRACT#ACTIVE' },
+        ConditionExpression: '#version = :version',
+        ExpressionAttributeNames: { '#version': 'version' },
+        ExpressionAttributeValues: { ':version': activeResult.Item.version },
+      },
+    })
+  }
+  if (transactionItems.length > 100) {
+    return json(409, {
+      error: 'This product has too many dependent records to delete in one safe transaction',
+      details: ['No records were changed. Contact support to arrange a controlled cleanup.'],
+    })
+  }
+
+  try {
+    await database.send(new TransactWriteCommand({ TransactItems: transactionItems }))
+  } catch (error) {
+    if (isConditionalConflict(error)) {
+      return json(409, { error: 'Product data changed while deleting; refresh the page and try again' })
+    }
+    throw error
+  }
+
+  return json(200, {
+    deletedProduct: product.name,
+    deletedMetrics: deletedMetricIds.size,
+    deletedTargets: targetsToDelete.length,
+    updatedOrganizationUnits: unitsToUpdate.length,
+    ...(activeContractUpdate ? { activeContractVersion: activeContractUpdate.version } : {}),
+    activeContractRemoved: removeActiveContract,
+    preservedHistoricalEvents: true,
+    preservedHistoricalContractVersions: true,
+  })
+}
+
 async function listLeaderTargets(
   companyId: string,
-  orgUnitId: string,
-  subject: string,
+  allowedUnitIds: Set<string>,
   cursor: string | undefined,
-  parentUnitId?: string,
+  productScope: Set<string>,
 ): Promise<APIGatewayProxyResultV2> {
   const prefix = configPrefix('targets')
   let exclusiveStartKey: Record<string, unknown> | undefined
@@ -3070,8 +4006,7 @@ async function listLeaderTargets(
     }))
     pagesRead += 1
     for (const item of result.Items ?? []) {
-      const owner = isRecord(item.createdBy) ? item.createdBy : undefined
-      if (item.orgUnitId !== orgUnitId || owner?.subject !== subject) continue
+      if (typeof item.orgUnitId !== 'string' || !allowedUnitIds.has(item.orgUnitId)) continue
       items.push(toPublicConfiguration(item))
       if (items.length === 100) {
         lastEvaluatedKey = { pk: item.pk, sk: item.sk }
@@ -3085,7 +4020,7 @@ async function listLeaderTargets(
 
   return json(200, {
     items,
-    eligibleProductIds: [...await getLeaderTargetProductScope(companyId, parentUnitId)],
+    eligibleProductIds: [...productScope],
     nextCursor: lastEvaluatedKey
       ? Buffer.from(String(lastEvaluatedKey.sk), 'utf8').toString('base64url')
       : undefined,
@@ -3122,20 +4057,11 @@ async function getCompanyAdminProductIds(companyId: string, subject: string): Pr
   return productIds
 }
 
-async function getLeaderTargetProductScope(
+async function listLeaderProducts(
   companyId: string,
-  managerUnitId?: string,
-): Promise<Set<string>> {
-  const productIds = new Set<string>()
-  if (managerUnitId) {
-    const managerUnit = await database.send(new GetCommand({
-      TableName: tableName,
-      Key: { pk: `COMPANY#${companyId}`, sk: configSortKey('org-units', managerUnitId) },
-      ProjectionExpression: '#active',
-      ExpressionAttributeNames: { '#active': 'active' },
-    }))
-    if (managerUnit.Item?.active !== true) return productIds
-  }
+  productScope: Set<string>,
+): Promise<APIGatewayProxyResultV2> {
+  const items: Array<Record<string, unknown>> = []
   let exclusiveStartKey: Record<string, unknown> | undefined
   do {
     const result = await database.send(new QueryCommand({
@@ -3143,26 +4069,16 @@ async function getLeaderTargetProductScope(
       KeyConditionExpression: 'pk = :pk AND begins_with(sk, :prefix)',
       ExpressionAttributeValues: {
         ':pk': `COMPANY#${companyId}`,
-        ':prefix': configPrefix('targets'),
+        ':prefix': configPrefix('products'),
       },
       ExclusiveStartKey: exclusiveStartKey,
     }))
-    for (const target of result.Items ?? []) {
-      if (!isTargetSetByManager(target, managerUnitId)) continue
-      for (const productId of await getTargetProductIds(companyId, target, false)) productIds.add(productId)
+    for (const product of result.Items ?? []) {
+      if (typeof product.id === 'string' && productScope.has(product.id)) items.push(toPublicConfiguration(product))
     }
     exclusiveStartKey = result.LastEvaluatedKey
   } while (exclusiveStartKey)
-  const activeProducts = await Promise.all([...productIds].map(async (productId) => {
-    const result = await database.send(new GetCommand({
-      TableName: tableName,
-      Key: { pk: `COMPANY#${companyId}`, sk: configSortKey('products', productId) },
-      ProjectionExpression: '#active',
-      ExpressionAttributeNames: { '#active': 'active' },
-    }))
-    return result.Item?.active === true ? productId : undefined
-  }))
-  return new Set(activeProducts.filter((productId): productId is string => productId !== undefined))
+  return json(200, { items })
 }
 
 async function getTargetProductIds(
@@ -3266,6 +4182,7 @@ async function updateConfiguration(
     id,
     parsed.value,
     existing.Item.active === true,
+    existing.Item,
   )
   if (!prepared.ok) return prepared.response
 
@@ -3348,6 +4265,7 @@ async function prepareConfiguration(
   id: string,
   input: unknown,
   defaultActive: boolean,
+  existingItem?: Record<string, unknown>,
 ): Promise<PreparedConfiguration> {
   if (resource === 'products') {
     const errors = validateProduct(input)
@@ -3382,6 +4300,22 @@ async function prepareConfiguration(
         return invalidConfiguration(['parentUnitId must refer to an active organization unit in this company'])
       }
     }
+    const existingAssignment = Array.isArray(existingItem?.assignedProductIds)
+      ? existingItem.assignedProductIds.filter((value): value is string => typeof value === 'string')
+      : []
+    const assignedProductIds = input.assignedProductIds ?? existingAssignment
+    // A unit can only be given products its parent already holds; top-level units draw from the whole catalog.
+    const assignable = input.parentUnitId
+      ? await getUnitProductScope(companyId, input.parentUnitId)
+      : await loadActiveProductIds(companyId)
+    const unassignable = findUnassignableProducts(assignedProductIds, assignable)
+    if (input.assignedProductIds !== undefined && unassignable.length > 0) {
+      return invalidConfiguration([
+        input.parentUnitId
+          ? 'assignedProductIds may only contain active products assigned to the parent unit'
+          : 'assignedProductIds may only contain active company products',
+      ])
+    }
     return {
       ok: true,
       value: {
@@ -3389,6 +4323,7 @@ async function prepareConfiguration(
         unitType: input.type.trim(),
         parentUnitId: input.parentUnitId,
         jurisdiction: input.jurisdiction,
+        assignedProductIds: assignedProductIds.filter((productId) => assignable.has(productId)),
         active: input.active ?? defaultActive,
       },
     }
@@ -3716,8 +4651,87 @@ function invalidConfiguration(errors: string[]): PreparedConfiguration {
   return { ok: false, response: json(400, { error: 'Invalid configuration', details: errors }) }
 }
 
-function getAdminCompanyId(event: APIGatewayProxyEventV2): string | undefined {
-  return getCompanyAdminId(getJwtClaims(event))
+function getRequestHeader(event: APIGatewayProxyEventV2, name: string): string | undefined {
+  const value = event.headers?.[name]
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined
+}
+
+async function listAdminCompanyIds(claims: unknown): Promise<string[]> {
+  const ids = new Set<string>()
+  const legacy = getCompanyAdminId(claims)
+  if (legacy) ids.add(legacy)
+  const subject = getJwtSubject(claims)
+  if (subject && getJwtGroups(claims).includes('CompanyAdmin')) {
+    let exclusiveStartKey: Record<string, unknown> | undefined
+    do {
+      const result = await database.send(new QueryCommand({
+        TableName: tableName,
+        KeyConditionExpression: 'pk = :pk AND begins_with(sk, :prefix)',
+        ExpressionAttributeValues: { ':pk': `ADMIN#${subject}`, ':prefix': 'COMPANY#' },
+        ConsistentRead: true,
+        ExclusiveStartKey: exclusiveStartKey,
+      }))
+      for (const item of result.Items ?? []) {
+        if (item.kind === 'COMPANY_ADMIN_MEMBERSHIP' && typeof item.companyId === 'string' &&
+          /^[A-Za-z0-9_-]{1,128}$/.test(item.companyId)) ids.add(item.companyId)
+      }
+      exclusiveStartKey = result.LastEvaluatedKey
+    } while (exclusiveStartKey)
+  }
+  return [...ids]
+}
+
+async function resolveAdminCompanyId(event: APIGatewayProxyEventV2): Promise<string | undefined> {
+  const claims = getJwtClaims(event)
+  if (!getJwtGroups(claims).includes('CompanyAdmin')) return undefined
+  const companyIds = await listAdminCompanyIds(claims)
+  const requested = getRequestHeader(event, 'x-juu-company-id')
+  if (requested) return companyIds.includes(requested) ? requested : undefined
+  return companyIds.length === 1 ? companyIds[0] : undefined
+}
+
+type LeaderAssignment = { companyId: string; orgUnitId: string; sortKey: string }
+
+async function listLeaderAssignments(subject: string): Promise<LeaderAssignment[]> {
+  const assignments: LeaderAssignment[] = []
+  let exclusiveStartKey: Record<string, unknown> | undefined
+  do {
+    const result = await database.send(new QueryCommand({
+      TableName: tableName,
+      KeyConditionExpression: 'pk = :pk',
+      ExpressionAttributeValues: { ':pk': `LEADER#${subject}` },
+      ConsistentRead: true,
+      ExclusiveStartKey: exclusiveStartKey,
+    }))
+    for (const item of result.Items ?? []) {
+      if (typeof item.sk === 'string' && item.sk.startsWith('ASSIGNMENT') &&
+        typeof item.companyId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(item.companyId) &&
+        typeof item.orgUnitId === 'string' && isResourceId(item.orgUnitId) &&
+        typeof item.sk === 'string') {
+        assignments.push({ companyId: item.companyId, orgUnitId: item.orgUnitId, sortKey: item.sk })
+      }
+    }
+    exclusiveStartKey = result.LastEvaluatedKey
+  } while (exclusiveStartKey)
+  return assignments
+}
+
+function leaderAssignmentSortKey(companyId: string, orgUnitId: string): string {
+  return `ASSIGNMENT#${companyId}#${orgUnitId}`
+}
+
+async function resolveCompanyLeaderScope(
+  event: APIGatewayProxyEventV2,
+): Promise<{ companyId: string; orgUnitId: string } | undefined> {
+  const subject = getCompanyLeaderSubject(getJwtClaims(event))
+  if (!subject) return undefined
+  const requestedCompany = getRequestHeader(event, 'x-juu-company-id')
+  const requestedUnit = getRequestHeader(event, 'x-juu-org-unit-id')
+  const candidates = (await listLeaderAssignments(subject)).filter((assignment) =>
+    (!requestedCompany || assignment.companyId === requestedCompany) &&
+    (!requestedUnit || assignment.orgUnitId === requestedUnit))
+  if (candidates.length !== 1) return undefined
+  return { companyId: candidates[0].companyId, orgUnitId: candidates[0].orgUnitId }
 }
 
 function getOfficerAttribution(claims: unknown, orgUnitId?: string): OfficerAttribution | undefined {
@@ -3730,24 +4744,6 @@ function getOfficerAttribution(claims: unknown, orgUnitId?: string): OfficerAttr
     hierarchyLevel: orgUnitId ? 'organization-unit' : 'company',
     ...(orgUnitId ? { orgUnitId } : {}),
   }
-}
-
-async function resolveCompanyLeaderScope(
-  event: APIGatewayProxyEventV2,
-): Promise<{ companyId: string; orgUnitId: string } | undefined> {
-  const subject = getCompanyLeaderSubject(getJwtClaims(event))
-  if (!subject) return undefined
-  const assignment = await database.send(new GetCommand({
-    TableName: tableName,
-    Key: { pk: `LEADER#${subject}`, sk: 'ASSIGNMENT' },
-    ConsistentRead: true,
-  }))
-  if (assignment.Item?.kind !== 'COMPANY_LEADER_ASSIGNMENT' ||
-    typeof assignment.Item.companyId !== 'string' ||
-    !/^[A-Za-z0-9_-]{1,128}$/.test(assignment.Item.companyId) ||
-    typeof assignment.Item.orgUnitId !== 'string' ||
-    !isResourceId(assignment.Item.orgUnitId)) return undefined
-  return { companyId: assignment.Item.companyId, orgUnitId: assignment.Item.orgUnitId }
 }
 
 function getJwtClaims(event: APIGatewayProxyEventV2): unknown {
@@ -3779,12 +4775,12 @@ function validateText(
   }
 }
 
-function parseBody(body: string | undefined):
+function parseBody(body: string | undefined, maximumBytes = 350 * 1024):
   | { ok: true; value: unknown }
   | { ok: false; response: APIGatewayProxyResultV2 } {
   if (!body) return { ok: false, response: json(400, { error: 'Request body is required' }) }
-  if (Buffer.byteLength(body, 'utf8') > 350 * 1024) {
-    return { ok: false, response: json(413, { error: 'Request body cannot exceed 350 KiB' }) }
+  if (Buffer.byteLength(body, 'utf8') > maximumBytes) {
+    return { ok: false, response: json(413, { error: `Request body cannot exceed ${Math.floor(maximumBytes / 1024)} KiB` }) }
   }
   try {
     return { ok: true, value: JSON.parse(body) as unknown }

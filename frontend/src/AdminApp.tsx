@@ -1,9 +1,12 @@
-import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import { apiRequest } from './api'
 import { BrandMark } from './BrandMark'
-import { CombinedProductAnalysis } from './CombinedProductAnalysis'
-import { GeoBoundaryPicker, type GeoBoundarySelection } from './GeoBoundaryPicker'
+import { PerformanceWorkspace } from './PerformanceWorkspace'
+import { GeoBoundaryPicker, type GeoBoundaryGeometry, type GeoBoundarySelection } from './GeoBoundaryPicker'
 import { OrganizationDirectory } from './OrganizationDirectory'
+import { ProductAssignmentPicker } from './ProductAssignmentPicker'
+import { AllocatedAreaInput } from './AllocatedAreaInput'
+import { eventHistoryForProduct } from './productContract'
 
 type Resource = 'products' | 'locations' | 'metrics' | 'targets' | 'org-units'
 type CaptureMode = 'disabled' | 'optional' | 'required'
@@ -39,6 +42,7 @@ type EventContract = {
   standardFields: { senderLocation: CaptureMode; reportingLocation: CaptureMode }
   eventTypes: EventType[]
 }
+type VersionedEventContract = { version: number; contract: EventContract }
 type Product = {
   id: string
   name: string
@@ -68,6 +72,7 @@ type Metric = {
   description: string
   unit: string
   direction: 'higher' | 'lower'
+  contractVersion?: number
   eventType?: string
   formula?: Formula
   calculation?: {
@@ -108,18 +113,25 @@ type OrganizationUnit = {
   jurisdiction?: GeoBoundarySelection
   leaders?: string[]
   leaderContacts?: Array<{ name?: string; email: string; phoneNumber?: string }>
+  assignedProductIds?: string[]
   active: boolean
 }
 type PerformanceReport = {
-  metric: { name: string; unit: string }
+  metric: { name: string; unit: string; direction?: 'higher' | 'lower'; aggregation?: string }
+  range: { from: string; to: string; bucket: ReportBucket }
   summary: { value: number | null; matchedEvents: number; calculatedEvents: number; excludedEvents: number }
   timeSeries: Array<{ period: string; value: number; events: number }>
+  products: Array<{ productId: string; value: number; events: number }>
+  organizationUnits: Array<{ orgUnitId: string; value: number; events: number }>
+  senderLocationCells: Array<{ id: string; latitude: number; longitude: number; value: number; events: number }>
+  suppressedSenderLocationCellCount: number
   calculation?: {
     kind: 'metric-operation' | 'percentage-of-reference'
     zeroReferencePeriods?: number
     missingReferencePeriods?: number
   }
 }
+type ReportBucket = 'day' | 'week' | 'month' | 'quarter' | 'year'
 type ConfigItem = (Product | Location | Metric | Target | OrganizationUnit) & { resource?: Resource }
 type IntegrationKey = { integrationId: string; active: boolean; createdAt: string; revokedAt?: string }
 type BillingSummary = {
@@ -165,7 +177,6 @@ const navigation: Array<{ id: string; label: string; group: string; disabled?: b
   { id: 'overview', label: 'Overview', group: 'Workspace' },
   { id: 'organization', label: 'Organization', group: 'Configure' },
   { id: 'products', label: 'Products', group: 'Configure' },
-  { id: 'locations', label: 'Locations', group: 'Configure' },
   { id: 'contract', label: 'Event contract', group: 'Configure' },
   { id: 'metrics', label: 'Metrics', group: 'Configure' },
   { id: 'targets', label: 'Targets', group: 'Configure' },
@@ -195,6 +206,7 @@ export function AdminApp({
   })
   const [contract, setContract] = useState<EventContract>(blankContract)
   const [contractAvailable, setContractAvailable] = useState(false)
+  const [contractLoading, setContractLoading] = useState(true)
   const [contractError, setContractError] = useState('')
   const [companyName, setCompanyName] = useState('Loading company…')
   const [companyProfileError, setCompanyProfileError] = useState('')
@@ -269,6 +281,8 @@ export function AdminApp({
   }, [page, loadAccountBilling])
 
   const loadContract = useCallback(async () => {
+    setContractLoading(true)
+    setContractError('')
     try {
       const result = await apiRequest<{ contract: EventContract }>(apiUrl, '/v1/admin/event-contract')
       setContract(result.contract)
@@ -283,6 +297,8 @@ export function AdminApp({
       }
       setContractError(errorMessage(error))
       throw error
+    } finally {
+      setContractLoading(false)
     }
   }, [apiUrl])
 
@@ -376,8 +392,17 @@ export function AdminApp({
           {companyProfileError && <ErrorBanner message={`Unable to load the company profile: ${companyProfileError}`} />}
           {contractError && <ErrorBanner message={`Unable to load the event contract: ${contractError}`} />}
           {page === 'overview' && <Overview onNavigate={navigateTo} />}
-          {page === 'products' && <ProductsPage apiUrl={apiUrl} onNavigate={navigateTo} />}
-          {page === 'locations' && <LocationsPage apiUrl={apiUrl} />}
+          {page === 'products' && (
+            <ProductsPage
+              apiUrl={apiUrl}
+              contract={contract}
+              contractAvailable={contractAvailable}
+              contractLoading={contractLoading}
+              contractError={contractError}
+              onRefreshContract={loadContract}
+              onNavigate={navigateTo}
+            />
+          )}
           {page === 'organization' && <OrganizationPage apiUrl={apiUrl} companyName={companyName} />}
           {page === 'contract' && (
             <ContractPage
@@ -403,7 +428,7 @@ export function AdminApp({
 function Overview({ onNavigate }: { onNavigate: (page: string) => void }) {
   const steps = [
     { number: '01', title: 'Build your organization', copy: 'Set jurisdictions and leadership structure first. Each leader can create the next level beneath them.', page: 'organization', status: 'Start here' },
-    { number: '02', title: 'Set up your products', copy: 'Add products to the shared company catalog. Each entry records the signed-in officer and their hierarchy level.', page: 'products', status: 'Next' },
+    { number: '02', title: 'Set up your products', copy: 'Only the CEO adds products to the shared company catalog. Team leaders work with the products the CEO created.', page: 'products', status: 'Next' },
     { number: '03', title: 'Describe your events', copy: 'Choose the values partner systems should send.', page: 'contract', status: 'Configure' },
     { number: '04', title: 'Define meaningful metrics', copy: 'Turn declared measures into business performance indicators.', page: 'metrics', status: 'Configure' },
     { number: '05', title: 'Set company targets', copy: 'Set the company-wide targets first; leaders cascade targets for selected products down their teams.', page: 'targets', status: 'Team' },
@@ -446,18 +471,112 @@ function Overview({ onNavigate }: { onNavigate: (page: string) => void }) {
   )
 }
 
-function ProductsPage({ apiUrl, onNavigate }: { apiUrl: string; onNavigate: (page: string) => void }) {
+function ProductsPage({
+  apiUrl,
+  contract,
+  contractAvailable,
+  contractLoading,
+  contractError,
+  onRefreshContract,
+  onNavigate,
+}: {
+  apiUrl: string
+  contract: EventContract
+  contractAvailable: boolean
+  contractLoading: boolean
+  contractError: string
+  onRefreshContract: () => Promise<void>
+  onNavigate: (page: string) => void
+}) {
   const collection = useCollection<Product>(apiUrl, 'products')
   const orgUnits = useCollection<OrganizationUnit>(apiUrl, 'org-units')
+  const metrics = useCollection<Metric>(apiUrl, 'metrics')
+  const targets = useCollection<Target>(apiUrl, 'targets')
   const organizationReady = orgUnits.items.some((unit) => unit.active)
+  const allProducts = collection.items
+  const [selectedProductId, setSelectedProductId] = useState('')
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
   const [saving, setSaving] = useState(false)
+  const [contractVersions, setContractVersions] = useState<VersionedEventContract[]>([])
+  const [contractVersionsLoading, setContractVersionsLoading] = useState(true)
+  const [contractVersionsError, setContractVersionsError] = useState('')
+  const [deletingProductId, setDeletingProductId] = useState('')
+  const [productDeletionMessage, setProductDeletionMessage] = useState('')
+
+  const refreshContractVersions = useCallback(async () => {
+    setContractVersionsLoading(true)
+    setContractVersionsError('')
+    try {
+      let cursor: string | undefined
+      const all: VersionedEventContract[] = []
+      do {
+        const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''
+        const result = await apiRequest<{ items: VersionedEventContract[]; nextCursor?: string }>(
+          apiUrl,
+          `/v1/admin/event-contract/versions${query}`,
+        )
+        all.push(...result.items)
+        cursor = result.nextCursor
+      } while (cursor)
+      all.sort((first, second) => first.version - second.version)
+      setContractVersions(all)
+    } catch (reason) {
+      setContractVersionsError(errorMessage(reason))
+      throw reason
+    } finally {
+      setContractVersionsLoading(false)
+    }
+  }, [apiUrl])
+
+  useEffect(() => {
+    onRefreshContract().catch((error: unknown) => {
+      console.error('Unable to refresh the product event contract', error)
+    })
+    refreshContractVersions().catch((error: unknown) => {
+      console.error('Unable to load event contract history', error)
+    })
+  }, [onRefreshContract, refreshContractVersions])
+
+  useEffect(() => {
+    if (!allProducts.some((product) => product.id === selectedProductId)) {
+      setSelectedProductId(allProducts.find((product) => product.active)?.id ?? allProducts[0]?.id ?? '')
+    }
+  }, [allProducts, selectedProductId])
+
+  const selectedProduct = allProducts.find((product) => product.id === selectedProductId)
+  const selectedEventHistory = selectedProduct
+    ? eventHistoryForProduct(
+      contractVersions.map(({ version, contract: versionContract }) => ({
+        version,
+        eventTypes: versionContract.eventTypes,
+      })),
+      selectedProduct.id,
+    )
+    : []
+  const selectedEventKeys = new Set(selectedEventHistory.map(({ event }) => event.key))
+  const selectedMetrics = selectedProduct
+    ? metrics.items.filter((metric) => metric.calculation
+      ? metric.calculation.operands.some((operand) => operand.productId === selectedProduct.id)
+      : Boolean(metric.eventType && selectedEventKeys.has(metric.eventType) &&
+        (metric.contractVersion === undefined || selectedEventHistory.some(({ event, versions }) =>
+          event.key === metric.eventType && versions.includes(metric.contractVersion!)))))
+    : []
+  const metricById = new Map(metrics.items.map((metric) => [metric.id, metric]))
+  const selectedTargets = selectedProduct
+    ? targets.items.filter((target) => {
+      const metric = metricById.get(target.metricId)
+      return target.productId === selectedProduct.id ||
+        target.referenceProductId === selectedProduct.id ||
+        metric?.calculation?.operands.some((operand) => operand.productId === selectedProduct.id)
+    })
+    : []
+
   async function submit(event: FormEvent) {
     event.preventDefault()
     setSaving(true)
     try {
-      await apiRequest(apiUrl, '/v1/admin/config/products', { method: 'POST', body: { name, description } })
+      await apiRequest(apiUrl, '/v1/admin/config/products',  { method: 'POST', body: { name, description } })
       setName('')
       setDescription('')
       await collection.refresh()
@@ -467,16 +586,67 @@ function ProductsPage({ apiUrl, onNavigate }: { apiUrl: string; onNavigate: (pag
       setSaving(false)
     }
   }
+
+  async function permanentlyDeleteProduct(product: Product) {
+    const confirmed = window.confirm(
+      `Permanently delete “${product.name}” and its related metrics, targets and unit assignments? ` +
+      'A new active contract version will remove its event links; historical contract versions and ingested events will be preserved. This cannot be undone.',
+    )
+    if (!confirmed) return
+    setDeletingProductId(product.id)
+    setProductDeletionMessage('')
+    collection.setError('')
+    try {
+      const result = await apiRequest<{
+        deletedProduct: string
+        deletedMetrics: number
+        deletedTargets: number
+        updatedOrganizationUnits: number
+        activeContractVersion?: number
+        activeContractRemoved: boolean
+      }>(
+        apiUrl,
+        `/v1/admin/config/products/${encodeURIComponent(product.id)}/permanent`,
+        { method: 'DELETE' },
+      )
+      const deletionSummary =
+        `${result.deletedProduct} was permanently deleted, along with ${result.deletedMetrics} metric(s) and ` +
+        `${result.deletedTargets} target(s) and updated ${result.updatedOrganizationUnits} organization unit(s). ` +
+        `Historical events and contract versions were preserved.` +
+        (result.activeContractVersion ? ` Active contract is now v${result.activeContractVersion}.` : '') +
+        (result.activeContractRemoved ? ' No active event contract remains; publish a new contract to accept events.' : '')
+      setProductDeletionMessage(deletionSummary)
+      setSelectedProductId('')
+      try {
+        await Promise.all([
+          collection.refresh(),
+          orgUnits.refresh(),
+          metrics.refresh(),
+          targets.refresh(),
+          onRefreshContract(),
+          refreshContractVersions(),
+        ])
+      } catch (reason) {
+        console.error('Unable to refresh product configuration after permanent deletion', reason)
+        setProductDeletionMessage(`${deletionSummary} Refresh the page to reload the updated configuration.`)
+      }
+    } catch (reason) {
+      collection.setError(errorMessage(reason))
+    } finally {
+      setDeletingProductId('')
+    }
+  }
+
   return (
-    <ResourceLayout eyebrow="CONFIGURE" title="Products" intro="After building the organization structure, officers add products to one shared company catalog. Each product records the signed-in officer and their company or unit-level hierarchy scope." count={collection.items.length}>
+    <ResourceLayout eyebrow="CONFIGURE" title="Products" intro="Select any product to review its saved event and custom-field history across contract versions, along with related metrics and targets. Inactive products remain available for historical review." count={allProducts.length}>
       {!orgUnits.loading && !organizationReady && (
         <div className="callout-warning">
-          <strong>Set up the organization first.</strong> Product entries are recorded against the signed-in officer's hierarchy. Add at least one active unit before creating products. <button onClick={() => onNavigate('organization')}>Build your organization →</button>
+          <strong>Set up the organization first.</strong> Product entries are recorded against the signed-in CEO. Add at least one active unit before creating products. <button onClick={() => onNavigate('organization')}>Build your organization →</button>
         </div>
       )}
       <div className="resource-grid">
         <section className="surface form-surface">
-          <SectionTitle title="Add a product" copy="The catalog is shared company-wide; the backend records your signed-in profile and hierarchy level." />
+          <SectionTitle title="Add a product" copy="The catalog is shared company-wide; the backend records your signed-in profile as the creator." />
           <form className="stack-form" onSubmit={submit}>
             <FormField label="Product name" required><input value={name} onChange={(event) => setName(event.target.value)} maxLength={128} placeholder="e.g. Money transfers" required /></FormField>
             <FormField label="Description"><textarea value={description} onChange={(event) => setDescription(event.target.value)} maxLength={512} rows={3} placeholder="What does this product do?" /></FormField>
@@ -484,91 +654,146 @@ function ProductsPage({ apiUrl, onNavigate }: { apiUrl: string; onNavigate: (pag
           </form>
         </section>
         <section className="surface list-surface">
-          <SectionTitle title="Your products" copy="Use these IDs when partner systems send events." />
-          <ResourceState loading={collection.loading || orgUnits.loading} error={collection.error || orgUnits.error} empty={!collection.items.length} emptyText="No products yet. Add your first one to get started." onRetry={() => { void collection.refresh(); void orgUnits.refresh() }} />
+          <SectionTitle title="Your products" copy="Select a product to review every saved event contract version, its metrics and targets." />
+          {productDeletionMessage && <p className="success-message" role="status">{productDeletionMessage}</p>}
+          <ResourceState loading={collection.loading || orgUnits.loading} error={collection.error || orgUnits.error} empty={!allProducts.length} emptyText="No products yet. Add your first one to get started." onRetry={() => { void collection.refresh(); void orgUnits.refresh() }} />
           <div className="resource-list">
-            {collection.items.map((item) => (
-              <ResourceRow
-                key={item.id}
-                title={item.name}
-                subtitle={[
-                  item.description || 'No description',
-                  item.createdBy
-                    ? `Added by ${item.createdBy.name || item.createdBy.email || 'company officer'} · ${
-                      item.createdBy.hierarchyLevel === 'organization-unit'
-                        ? orgUnits.items.find((unit) => unit.id === item.createdBy?.orgUnitId)?.name ?? 'assigned unit'
-                        : 'company level'
-                    }`
-                    : undefined,
-                ].filter(Boolean).join(' · ')}
-                id={item.id}
-                active={item.active}
-                allowRestore
-                onToggle={() => collection.toggle(item)}
-              />
+            {allProducts.map((item) => (
+              <div className={`resource-row ${item.active ? '' : 'is-inactive'}`} key={item.id}>
+                <button
+                  type="button"
+                  className={`product-select-button${selectedProductId === item.id ? ' selected' : ''}`}
+                  aria-pressed={selectedProductId === item.id}
+                  onClick={() => setSelectedProductId(item.id)}
+                >
+                  <span className="resource-icon">{item.name.slice(0, 1).toUpperCase()}</span>
+                  <span className="resource-copy">
+                    <strong>{item.name}</strong>
+                    <small>{[
+                      item.description || 'No description',
+                      item.createdBy
+                        ? `Added by ${item.createdBy.name || item.createdBy.email || 'company officer'} · ${
+                          item.createdBy.hierarchyLevel === 'organization-unit'
+                            ? orgUnits.items.find((unit) => unit.id === item.createdBy?.orgUnitId)?.name ?? 'assigned unit'
+                            : 'company level'
+                        }`
+                        : undefined,
+                    ].filter(Boolean).join(' · ')}</small>
+                    <code>{item.id}</code>
+                  </span>
+                  <span className={`status-pill ${item.active ? 'active' : 'inactive'}`}><span />{item.active ? 'Active' : 'Inactive'}</span>
+                </button>
+                <div className="product-row-actions">
+                  <button className={item.active ? 'text-danger' : 'text-button'} onClick={() => collection.toggle(item)}>{item.active ? 'Deactivate' : 'Restore'}</button>
+                  {!item.active && <button
+                    className="text-danger"
+                    onClick={() => { void permanentlyDeleteProduct(item) }}
+                    disabled={deletingProductId === item.id}
+                  >{deletingProductId === item.id ? 'Deleting…' : 'Delete permanently'}</button>}
+                </div>
+              </div>
             ))}
           </div>
+          {selectedProduct && (
+            <section className="product-detail" aria-live="polite">
+              <div className="product-detail-heading">
+                <div>
+                  <p className="eyebrow">PRODUCT DETAILS</p>
+                  <h3>{selectedProduct.name}</h3>
+                  <code className="product-detail-id">{selectedProduct.id}</code>
+                </div>
+                <div className="product-detail-contract-actions">
+                  <span className="version-pill">{contractVersionsLoading || contractLoading ? 'Loading contract history…' : `${contractVersions.length} saved version${contractVersions.length === 1 ? '' : 's'}${contractAvailable ? ` · active v${contract.version}` : ''}`}</span>
+                  <button type="button" className="text-button" onClick={() => {
+                    onRefreshContract().catch((error: unknown) => {
+                      console.error('Unable to refresh the product event contract', error)
+                    })
+                    refreshContractVersions().catch((error: unknown) => {
+                      console.error('Unable to refresh event contract history', error)
+                    })
+                  }} disabled={contractLoading || contractVersionsLoading}>Refresh</button>
+                </div>
+              </div>
+              {contractError && <ErrorBanner message={`Unable to load active contract status: ${contractError}`} />}
+              <div className="product-detail-section">
+                <h4>Event types and custom fields across all versions</h4>
+                {contractVersionsError
+                  ? <div className="inline-error"><ErrorBanner message={`Unable to load event contract history: ${contractVersionsError}`} /><button className="text-button" onClick={() => {
+                    refreshContractVersions().catch((error: unknown) => {
+                      console.error('Unable to refresh event contract history', error)
+                    })
+                  }}>Try again</button></div>
+                  : contractVersionsLoading
+                    ? <p className="product-detail-empty">Loading all saved event contract versions…</p>
+                    : selectedEventHistory.length === 0
+                      ? <div className="product-detail-empty">
+                        <p>{contractVersions.length ? 'No saved event definitions are linked to this product.' : 'No event contract versions have been published.'}</p>
+                        {contractVersions.length > 0 && <p>Check product assignments in <button className="text-button" onClick={() => onNavigate('contract')}>Event contract</button>.</p>}
+                      </div>
+                      : selectedEventHistory.map(({ event, versions, linkedProductIds }) => (
+                      <article className="product-detail-item" key={`${event.key}-${versions.join('-')}-${JSON.stringify(event.fields)}`}>
+                        <strong>{event.label || event.key}</strong>
+                        <small><code>{event.key}</code>{event.description ? ` · ${event.description}` : ''}</small>
+                        <small>Contract version{versions.length === 1 ? '' : 's'}: {versions.map((version) => `v${version}${contractAvailable && version === contract.version ? ' (active)' : ''}`).join(', ')}</small>
+                        <small>Linked product{linkedProductIds.length === 1 ? '' : 's'}: {linkedProductIds.map((productId) => allProducts.find((product) => product.id === productId)?.name ?? productId).join(', ')}</small>
+                        {event.fields.length > 0
+                          ? <ul className="product-detail-fields">{event.fields.map((field) => (
+                            <li key={field.key}>
+                              <span>{field.label || field.key}</span>
+                              <code>{field.key}</code>
+                              <small>{field.type} · {field.role}{field.required ? ' · required' : ' · optional'}{field.unit ? ` · ${field.unit}` : ''}{field.description ? ` · ${field.description}` : ''}</small>
+                            </li>
+                          ))}</ul>
+                          : <p className="product-detail-empty">No custom fields.</p>}
+                      </article>
+                    ))}
+              </div>
+              <div className="product-detail-section">
+                <h4>Metrics</h4>
+                {metrics.loading
+                  ? <p className="product-detail-empty">Loading metrics…</p>
+                  : metrics.error
+                    ? <div className="inline-error"><ErrorBanner message={`Unable to load metrics: ${metrics.error}`} /><button className="text-button" onClick={() => { void metrics.refresh() }}>Try again</button></div>
+                    : selectedMetrics.length === 0
+                      ? <p className="product-detail-empty">No metrics are defined for this product.</p>
+                      : selectedMetrics.map((metric) => (
+                        <div className="product-detail-line" key={metric.id}>
+                          <span><strong>{metric.name}</strong><small>{metric.unit}{metric.contractVersion ? ` · Contract v${metric.contractVersion}` : ''}{metric.description ? ` · ${metric.description}` : metric.eventType ? ` · ${metric.eventType}` : ' · Calculated metric'}</small></span>
+                          <span className={`status-pill ${metric.active ? 'active' : 'inactive'}`}><span />{metric.active ? 'Active' : 'Inactive'}</span>
+                        </div>
+                      ))}
+              </div>
+              <div className="product-detail-section">
+                <h4>Targets</h4>
+                {targets.loading
+                  ? <p className="product-detail-empty">Loading targets…</p>
+                  : targets.error
+                    ? <div className="inline-error"><ErrorBanner message={`Unable to load targets: ${targets.error}`} /><button className="text-button" onClick={() => { void targets.refresh() }}>Try again</button></div>
+                    : selectedTargets.length === 0
+                      ? <p className="product-detail-empty">No targets have been set for this product.</p>
+                      : selectedTargets.map((target) => {
+                        const metric = metricById.get(target.metricId)
+                        return (
+                          <div className="product-detail-line" key={target.id}>
+                            <span>
+                              <strong>{metric?.name ?? 'Metric'} · {target.targetValue}{target.targetMode === 'percentage' ? '%' : ` ${metric?.unit ?? ''}`}</strong>
+                              <small>{target.period} · {target.startDate} to {target.endDate}{target.orgUnitId ? ' · Organization unit' : ' · Company-wide'}</small>
+                            </span>
+                            <span className={`status-pill ${target.active ? 'active' : 'inactive'}`}><span />{target.active ? 'Active' : 'Inactive'}</span>
+                          </div>
+                        )
+                      })}
+              </div>
+            </section>
+          )}
         </section>
       </div>
     </ResourceLayout>
   )
 }
 
-function LocationsPage({ apiUrl }: { apiUrl: string }) {
-  const collection = useCollection<Location>(apiUrl, 'locations')
-  const [name, setName] = useState('')
-  const [description, setDescription] = useState('')
-  const [kind, setKind] = useState<Location['kind']>('region')
-  const [parentLocationId, setParentLocationId] = useState('')
-  const [latitude, setLatitude] = useState('')
-  const [longitude, setLongitude] = useState('')
-  const [saving, setSaving] = useState(false)
-  async function submit(event: FormEvent) {
-    event.preventDefault()
-    setSaving(true)
-    const body = {
-      name,
-      description,
-      kind,
-      ...(parentLocationId ? { parentLocationId } : {}),
-      ...(kind === 'point' ? { latitude: Number(latitude), longitude: Number(longitude) } : {}),
-    }
-    try {
-      await apiRequest(apiUrl, '/v1/admin/config/locations', { method: 'POST', body })
-      setName('')
-      setDescription('')
-      setParentLocationId('')
-      setLatitude('')
-      setLongitude('')
-      await collection.refresh()
-    } catch (error) {
-      collection.setError(errorMessage(error))
-    } finally {
-      setSaving(false)
-    }
-  }
-  return (
-    <ResourceLayout eyebrow="CONFIGURE" title="Reporting locations" intro="Add the places used to group and compare your performance. Sender GPS is a separate, optional event field." count={collection.items.length}>
-      <div className="resource-grid">
-        <section className="surface form-surface">
-          <SectionTitle title="Add a location" copy="Create a region or a point on the map." />
-          <form className="stack-form" onSubmit={submit}>
-            <FormField label="Location name" required><input value={name} onChange={(event) => setName(event.target.value)} maxLength={128} placeholder="e.g. Nairobi" required /></FormField>
-            <FormField label="Type" required><select value={kind} onChange={(event) => setKind(event.target.value as Location['kind'])}><option value="region">Region</option><option value="point">Point</option></select></FormField>
-            {kind === 'point' && <div className="inline-fields"><FormField label="Latitude" required><input type="number" min="-90" max="90" step="any" value={latitude} onChange={(event) => setLatitude(event.target.value)} required /></FormField><FormField label="Longitude" required><input type="number" min="-180" max="180" step="any" value={longitude} onChange={(event) => setLongitude(event.target.value)} required /></FormField></div>}
-            {collection.items.some((item) => item.kind === 'region' && item.active) && <FormField label="Parent region"><select value={parentLocationId} onChange={(event) => setParentLocationId(event.target.value)}><option value="">No parent</option>{collection.items.filter((item) => item.kind === 'region' && item.active).map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></FormField>}
-            <FormField label="Description"><textarea value={description} onChange={(event) => setDescription(event.target.value)} maxLength={512} rows={3} placeholder="Optional context for your team" /></FormField>
-            <button className="primary-button" disabled={saving}>{saving ? 'Adding…' : 'Add location'} <span>＋</span></button>
-          </form>
-        </section>
-        <section className="surface list-surface">
-          <SectionTitle title="Your locations" copy="Locations can be used to scope targets and group reports." />
-          <ResourceState loading={collection.loading} error={collection.error} empty={!collection.items.length} emptyText="No reporting locations yet." onRetry={collection.refresh} />
-          <div className="resource-list">{collection.items.map((item) => <ResourceRow key={item.id} title={item.name} subtitle={`${item.kind === 'region' ? 'Region' : `Point · ${item.latitude}, ${item.longitude}`}${item.parentLocationId ? ' · has parent region' : ''}`} id={item.id} active={item.active} allowRestore onToggle={() => collection.toggle(item)} />)}</div>
-        </section>
-      </div>
-    </ResourceLayout>
-  )
+function isEventTypeVisible(event: EventType, activeProductIds: Set<string>) {
+  return !event.productIds?.length || event.productIds.some((id) => activeProductIds.has(id))
 }
 
 function ContractPage({ apiUrl, contract, available, onSaved }: { apiUrl: string; contract: EventContract; available: boolean; onSaved: () => Promise<void> }) {
@@ -578,6 +803,10 @@ function ContractPage({ apiUrl, contract, available, onSaved }: { apiUrl: string
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
   useEffect(() => setDraft(contract), [contract])
+  const activeProductIds = new Set(products.items.filter((product) => product.active).map((product) => product.id))
+  const visibleEvents = draft.eventTypes
+    .map((event, index) => ({ event, index }))
+    .filter(({ event }) => products.loading || isEventTypeVisible(event, activeProductIds))
 
   function updateEvent(index: number, values: Partial<EventType>) {
     setDraft((current) => ({ ...current, eventTypes: current.eventTypes.map((event, position) => position === index ? { ...event, ...values } : event) }))
@@ -622,9 +851,13 @@ function ContractPage({ apiUrl, contract, available, onSaved }: { apiUrl: string
       setError(`Cannot validate product links: ${products.error}`)
       return
     }
+    // Event types that only served deactivated products are retired with the new version.
+    const eventTypes = draft.eventTypes
+      .filter((event) => isEventTypeVisible(event, activeProductIds))
+      .map((event) => event.productIds ? { ...event, productIds: event.productIds.filter((id) => activeProductIds.has(id)) } : event)
     setSaving(true)
     try {
-      const next = { ...draft, version: available ? contract.version + 1 : 1 }
+      const next = { ...draft, eventTypes, version: available ? contract.version + 1 : 1 }
       await apiRequest(apiUrl, '/v1/admin/event-contract', { method: 'PUT', body: next })
       await onSaved()
       setMessage(`Contract version ${next.version} is now active.`)
@@ -635,7 +868,7 @@ function ContractPage({ apiUrl, contract, available, onSaved }: { apiUrl: string
     }
   }
   return (
-    <ResourceLayout eyebrow="CONFIGURE" title="Event contract" intro="Tell your integration what business events and fields to send, and select which products can generate each event. Published versions are preserved so historical data keeps its meaning." count={draft.eventTypes.length} countLabel="event types">
+    <ResourceLayout eyebrow="CONFIGURE" title="Event contract" intro="Tell your integration what business events and fields to send, and select which products can generate each event. Published versions are preserved so historical data keeps its meaning." count={visibleEvents.length} countLabel="event types">
       <div className="contract-notice"><span className="notice-icon">i</span><span><strong>Juu handles standard fields.</strong> Sender location is captured only when your partner app has permission. Your company does not receive sender names, phone numbers, or recipient identity in map views.</span></div>
       <section className="surface contract-surface">
         <div className="contract-heading"><div><SectionTitle title={available ? `Active version ${contract.version}` : 'Create your first contract'} copy="Define the values that give your performance reports meaning." /></div><span className="version-pill">{available ? `v${contract.version}` : 'Not published'}</span></div>
@@ -643,11 +876,11 @@ function ContractPage({ apiUrl, contract, available, onSaved }: { apiUrl: string
           <FormField label="Sender location"><select value={draft.standardFields.senderLocation} onChange={(event) => setDraft((current) => ({ ...current, standardFields: { ...current.standardFields, senderLocation: event.target.value as CaptureMode } }))}><option value="disabled">Disabled</option><option value="optional">Optional</option><option value="required">Required</option></select><small>GPS coordinates supplied by the partner app with user permission.</small></FormField>
           <FormField label="Reporting location"><select value={draft.standardFields.reportingLocation} onChange={(event) => setDraft((current) => ({ ...current, standardFields: { ...current.standardFields, reportingLocation: event.target.value as CaptureMode } }))}><option value="disabled">Disabled</option><option value="optional">Optional</option><option value="required">Required</option></select><small>Juu location ID assigned to the event by your partner.</small></FormField>
         </div>
-        {draft.eventTypes.length === 0 && <div className="empty-inline">Add an event type to describe what the partner system should send.</div>}
+        {visibleEvents.length === 0 && <div className="empty-inline">Add an event type to describe what the partner system should send.</div>}
         <div className="event-list">
-          {draft.eventTypes.map((event, eventIndex) => (
+          {visibleEvents.map(({ event, index: eventIndex }, position) => (
             <article className="event-card" key={`event-${eventIndex}`}>
-              <div className="event-card-heading"><span className="event-index">{String(eventIndex + 1).padStart(2, '0')}</span><strong>Event type</strong><button className="text-danger" onClick={() => setDraft((current) => ({ ...current, eventTypes: current.eventTypes.filter((_, index) => index !== eventIndex) }))}>Remove</button></div>
+              <div className="event-card-heading"><span className="event-index">{String(position + 1).padStart(2, '0')}</span><strong>Event type</strong><button className="text-danger" onClick={() => setDraft((current) => ({ ...current, eventTypes: current.eventTypes.filter((_, index) => index !== eventIndex) }))}>Remove</button></div>
               <div className="inline-fields three-fields">
                 <FormField label="Stable key" required><input value={event.key} onChange={(change) => updateEvent(eventIndex, { key: change.target.value })} placeholder="money_transfer" /></FormField>
                 <FormField label="Display name" required><input value={event.label} onChange={(change) => updateEvent(eventIndex, { label: change.target.value })} placeholder="Money transfer" /></FormField>
@@ -659,22 +892,21 @@ function ContractPage({ apiUrl, contract, available, onSaved }: { apiUrl: string
                 {products.error && <ErrorBanner message={`Unable to load products: ${products.error}`} />}
                 {!products.loading && !products.error && products.items.length === 0 && <small>Add a company product before linking an event type.</small>}
                 <div className="event-product-options">
-                  {products.items.map((product) => {
+                  {products.items.filter((product) => product.active).map((product) => {
                     const selected = event.productIds?.includes(product.id) ?? false
                     return (
-                      <label className={!product.active ? 'is-inactive' : ''} key={product.id}>
+                      <label key={product.id}>
                         <input
                           type="checkbox"
                           checked={selected}
-                          disabled={!product.active && !selected}
                           onChange={() => toggleProduct(eventIndex, product.id)}
                         />
-                        <span>{product.name}{product.active ? '' : ' (inactive)'}</span>
+                        <span>{product.name}</span>
                       </label>
                     )
                   })}
                 </div>
-                <small>Select every product that can legitimately generate this event. At least one active product is required.</small>
+                <small>Select every product that can legitimately generate this event. At least one product is required.</small>
               </div>
               <div className="field-list-label"><span>Custom fields</span><span>Choose the type and display label your team will recognize.</span></div>
               {event.fields.map((field, fieldIndex) => (
@@ -714,6 +946,11 @@ function ContractPage({ apiUrl, contract, available, onSaved }: { apiUrl: string
 function MetricsPage({ apiUrl, contract, onNavigate }: { apiUrl: string; contract: EventContract; onNavigate: (page: string) => void }) {
   const collection = useCollection<Metric>(apiUrl, 'metrics')
   const products = useCollection<Product>(apiUrl, 'products')
+  const activeProductIds = useMemo(() => new Set(products.items.filter((product) => product.active).map((product) => product.id)), [products.items])
+  const visibleEventTypes = useMemo(() => contract.eventTypes.filter((event) => isEventTypeVisible(event, activeProductIds)), [contract.eventTypes, activeProductIds])
+  const visibleMetrics = collection.items.filter((item) => item.calculation
+    ? item.calculation.operands.every((operand) => activeProductIds.has(operand.productId))
+    : !item.eventType || visibleEventTypes.some((event) => event.key === item.eventType) || !contract.eventTypes.some((event) => event.key === item.eventType))
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
   const [unit, setUnit] = useState('')
@@ -724,12 +961,12 @@ function MetricsPage({ apiUrl, contract, onNavigate }: { apiUrl: string; contrac
   const [left, setLeft] = useState('')
   const [right, setRight] = useState('')
   const [saving, setSaving] = useState(false)
-  const selectedEvent = contract.eventTypes.find((item) => item.key === eventType)
+  const selectedEvent = visibleEventTypes.find((item) => item.key === eventType)
   const measures = selectedEvent?.fields.filter((field) => field.type === 'number' && field.role === 'measure') ?? []
-  const contractReady = contract.eventTypes.length > 0
+  const contractReady = visibleEventTypes.length > 0
   useEffect(() => {
-    if (!eventType && contract.eventTypes[0]) setEventType(contract.eventTypes[0].key)
-  }, [contract.eventTypes, eventType])
+    if (!eventType && visibleEventTypes[0]) setEventType(visibleEventTypes[0].key)
+  }, [visibleEventTypes, eventType])
   useEffect(() => {
     if (measures.length && !measures.some((field) => field.key === left)) setLeft(measures[0].key)
     if (measures.length && !measures.some((field) => field.key === right)) setRight(measures[Math.min(1, measures.length - 1)].key)
@@ -757,7 +994,7 @@ function MetricsPage({ apiUrl, contract, onNavigate }: { apiUrl: string; contrac
     }
   }
   return (
-    <ResourceLayout eyebrow="CONFIGURE" title="Metrics" intro="Define the event-based measures your company can use in targets and performance reports." count={collection.items.length}>
+    <ResourceLayout eyebrow="CONFIGURE" title="Metrics" intro="Define the event-based measures your company can use in targets and performance reports." count={visibleMetrics.length}>
       {!contractReady && <div className="callout-warning"><strong>Publish an event contract first.</strong> Metrics use its numeric measure fields. <button onClick={() => onNavigate('contract')}>Set up your contract →</button></div>}
       <div className="resource-grid">
         <section className="surface form-surface">
@@ -767,15 +1004,15 @@ function MetricsPage({ apiUrl, contract, onNavigate }: { apiUrl: string; contrac
             <FormField label="What does it mean?" required><textarea value={description} onChange={(event) => setDescription(event.target.value)} maxLength={512} rows={2} placeholder="Explain what this metric tells your team." required /></FormField>
             <div className="inline-fields"><FormField label="Unit" required><input value={unit} onChange={(event) => setUnit(event.target.value)} maxLength={32} placeholder="KES, transactions…" required /></FormField><FormField label="Better when" required><select value={direction} onChange={(event) => setDirection(event.target.value as Metric['direction'])}><option value="higher">Higher</option><option value="lower">Lower</option></select></FormField></div>
             <FormField label="Aggregate event results" required><select value={aggregation} onChange={(event) => setAggregation(event.target.value as NonNullable<Metric['aggregation']>)}><option value="sum">Sum</option><option value="average">Average</option><option value="min">Minimum</option><option value="max">Maximum</option><option value="count">Count valid events</option></select></FormField>
-            <FormField label="Event type" required><select value={eventType} onChange={(event) => setEventType(event.target.value)} disabled={!contractReady}><option value="">Select an event</option>{contract.eventTypes.map((item) => <option key={item.key} value={item.key}>{item.label}</option>)}</select></FormField>
+            <FormField label="Event type" required><select value={eventType} onChange={(event) => setEventType(event.target.value)} disabled={!contractReady}><option value="">Select an event</option>{visibleEventTypes.map((item) => <option key={item.key} value={item.key}>{item.label}</option>)}</select></FormField>
             <div className="formula-block"><span className="formula-label">CALCULATION</span><div className="formula-fields"><select aria-label="Formula operation" value={operator} onChange={(event) => setOperator(event.target.value as typeof operator)}><option value="field">Use field</option><option value="add">Add</option><option value="subtract">Subtract</option><option value="multiply">Multiply</option><option value="divide">Divide</option></select><select aria-label="First measure field" value={left} onChange={(event) => setLeft(event.target.value)} disabled={!measures.length}><option value="">Choose a measure</option>{measures.map((field) => <option key={field.key} value={field.key}>{field.label}</option>)}</select>{operator !== 'field' && <><span className="formula-operator">{operatorSymbol(operator)}</span><select aria-label="Second measure field" value={right} onChange={(event) => setRight(event.target.value)} disabled={!measures.length}><option value="">Choose a measure</option>{measures.map((field) => <option key={field.key} value={field.key}>{field.label}</option>)}</select></>}</div><small>Only numeric fields marked as measures can be used.</small></div>
             <button className="primary-button" disabled={saving || !contractReady || !measures.length}>{saving ? 'Creating…' : 'Create metric'} <span>＋</span></button>
           </form>
         </section>
         <section className="surface list-surface">
           <SectionTitle title="Your metrics" copy="Metrics and their formula stay immutable after creation." />
-          <ResourceState loading={collection.loading || products.loading} error={collection.error || products.error} empty={!collection.items.length} emptyText="Your metric definitions will appear here." onRetry={() => { void collection.refresh(); void products.refresh() }} />
-          <div className="resource-list">{collection.items.map((item) => {
+          <ResourceState loading={collection.loading || products.loading} error={collection.error || products.error} empty={!visibleMetrics.length} emptyText="Your metric definitions will appear here." onRetry={() => { void collection.refresh(); void products.refresh() }} />
+          <div className="resource-list">{visibleMetrics.map((item) => {
             const calculationDescription = item.calculation
               ? item.calculation.operands.map((operand) => {
                 const component = collection.items.find((metric) => metric.id === operand.metricId)
@@ -793,6 +1030,9 @@ function MetricsPage({ apiUrl, contract, onNavigate }: { apiUrl: string; contrac
 
 function OrganizationPage({ apiUrl, companyName }: { apiUrl: string; companyName: string }) {
   const collection = useCollection<OrganizationUnit>(apiUrl, 'org-units')
+  const productCollection = useCollection<Product>(apiUrl, 'products')
+  const activeProducts = productCollection.items.filter((product) => product.active)
+  const [assignedProductIds, setAssignedProductIds] = useState<string[]>([])
   const [name, setName] = useState('')
   const [unitType, setUnitType] = useState('')
   const [parentUnitId, setParentUnitId] = useState('')
@@ -802,6 +1042,7 @@ function OrganizationPage({ apiUrl, companyName }: { apiUrl: string; companyName
   const [leaderName, setLeaderName] = useState('')
   const [leaderPhoneNumber, setLeaderPhoneNumber] = useState('')
   const [leaderContactAttempted, setLeaderContactAttempted] = useState(false)
+  const [leaderExistingUser, setLeaderExistingUser] = useState(false)
   const [leaderUnitId, setLeaderUnitId] = useState('')
   const [recentlyCreatedUnitId, setRecentlyCreatedUnitId] = useState('')
   const [recentlyInvitedLeaderEmail, setRecentlyInvitedLeaderEmail] = useState('')
@@ -831,8 +1072,10 @@ function OrganizationPage({ apiUrl, companyName }: { apiUrl: string; companyName
           type: unitType,
           ...(parentUnitId ? { parentUnitId } : {}),
           ...(jurisdiction ? { jurisdiction } : {}),
+          assignedProductIds,
         },
       })
+      setAssignedProductIds([])
       setName('')
       setUnitType('')
       setParentUnitId('')
@@ -849,6 +1092,51 @@ function OrganizationPage({ apiUrl, companyName }: { apiUrl: string; companyName
     }
   }
 
+  const assignableForNewUnit = parentUnitId
+    ? activeProducts.filter((product) => collection.items.find((unit) => unit.id === parentUnitId)?.assignedProductIds?.includes(product.id))
+    : activeProducts
+  const assignableProductsFor = (unit: OrganizationUnit) => {
+    const parent = unit.parentUnitId ? collection.items.find((item) => item.id === unit.parentUnitId) : undefined
+    return parent ? activeProducts.filter((product) => parent.assignedProductIds?.includes(product.id)) : activeProducts
+  }
+
+  async function saveUnitProducts(unit: OrganizationUnit, productIds: string[]) {
+    collection.setError('')
+    setMessage('')
+    try {
+      await apiRequest(apiUrl, `/v1/admin/config/org-units/${encodeURIComponent(unit.id)}`, {
+        method: 'PUT',
+        body: {
+          name: unit.name,
+          type: unit.type,
+          ...(unit.parentUnitId ? { parentUnitId: unit.parentUnitId } : {}),
+          ...(unit.jurisdiction ? { jurisdiction: unit.jurisdiction } : {}),
+          assignedProductIds: productIds,
+        },
+      })
+      await collection.refresh()
+      setMessage(`Products updated for ${unit.name}. Units beneath it keep only the products it still holds.`)
+    } catch (error) {
+      collection.setError(errorMessage(error))
+    }
+  }
+
+  async function removeLeader(unit: OrganizationUnit, email: string) {
+    collection.setError('')
+    setMessage('')
+    try {
+      await apiRequest(
+        apiUrl,
+        `/v1/admin/org-units/${encodeURIComponent(unit.id)}/leaders/${encodeURIComponent(email)}`,
+        { method: 'DELETE' },
+      )
+      await collection.refresh()
+      setMessage(`${email} was removed as leader of ${unit.name} and no longer has access to its products or jurisdiction.`)
+    } catch (error) {
+      collection.setError(errorMessage(error))
+    }
+  }
+
   async function inviteLeader(event: FormEvent) {
     event.preventDefault()
     setLeaderContactAttempted(true)
@@ -859,7 +1147,7 @@ function OrganizationPage({ apiUrl, companyName }: { apiUrl: string; companyName
       const result = await apiRequest<{ invitedLeader: string; message: string }>(
         apiUrl,
         `/v1/admin/org-units/${encodeURIComponent(leaderUnitId)}/leaders`,
-        { method: 'POST', body: { leaderEmail, leaderName, leaderPhoneNumber } },
+        { method: 'POST', body: { leaderEmail, leaderName, leaderPhoneNumber, existingUser: leaderExistingUser } },
       )
       setLeaderEmail('')
       setLeaderName('')
@@ -927,7 +1215,8 @@ function OrganizationPage({ apiUrl, companyName }: { apiUrl: string; companyName
             </div>
             <FormField label="Unit name" required><input value={name} onChange={(event) => setName(event.target.value)} maxLength={128} placeholder="e.g. Mwea team" required /></FormField>
             <FormField label="Unit type" required><input value={unitType} onChange={(event) => setUnitType(event.target.value)} maxLength={64} placeholder="e.g. County director, sales team" required /></FormField>
-            <FormField label="Parent unit"><select value={parentUnitId} onChange={(event) => setParentUnitId(event.target.value)}><option value="">Top-level unit</option>{collection.items.filter((unit) => unit.active).map((unit) => <option key={unit.id} value={unit.id}>{unit.name}</option>)}</select></FormField>
+            <FormField label="Parent unit"><select value={parentUnitId} onChange={(event) => { setParentUnitId(event.target.value); setAssignedProductIds([]) }}><option value="">Top-level unit</option>{collection.items.filter((unit) => unit.active).map((unit) => <option key={unit.id} value={unit.id}>{unit.name}</option>)}</select></FormField>
+            <FormField label="Products assigned to this unit"><ProductAssignmentPicker products={assignableForNewUnit} value={assignedProductIds} onChange={setAssignedProductIds} emptyText={parentUnitId ? 'The parent unit has no products to hand down yet.' : 'Create products first, then assign them to units.'} /></FormField>
             <button className="primary-button" disabled={saving}>{saving ? 'Saving…' : 'Add unit'} <span>＋</span></button>
           </form>
         </section>
@@ -942,6 +1231,10 @@ function OrganizationPage({ apiUrl, companyName }: { apiUrl: string; companyName
               highlightedLeaderEmail={recentlyInvitedLeaderEmail}
               title="Company reporting tree"
               description="Choose any team at any level to view its details."
+              products={productCollection.items}
+              getAssignableProducts={assignableProductsFor}
+              onSaveProducts={saveUnitProducts}
+              onRemoveLeader={removeLeader}
             />
           )}
           {message && <p className="success-message" role="status">{message}</p>}
@@ -954,14 +1247,15 @@ function OrganizationPage({ apiUrl, companyName }: { apiUrl: string; companyName
         />
         <form className="inline-fields" onSubmit={inviteLeader}>
           <FormField label="Organization unit without an invited leader" required><select value={leaderUnitId} onChange={(event) => setLeaderUnitId(event.target.value)} required><option value="">Choose an unassigned unit</option>{collection.items.filter((unit) => unit.active && !unit.leaderContacts?.length && !unit.leaders?.length).map((unit) => <option key={unit.id} value={unit.id}>{unit.name}{unit.id === recentlyCreatedUnitId ? ' · just created' : ''}</option>)}</select></FormField>
-          <FormField label="Leader full name (optional)"><input value={leaderName} onChange={(event) => setLeaderName(event.target.value)} maxLength={128} autoComplete="name" /></FormField>
+          <label className="existing-user-toggle"><input type="checkbox" checked={leaderExistingUser} onChange={(event) => setLeaderExistingUser(event.target.checked)} /> Existing Juu user — link their account without sending an invitation</label>
+          <FormField label="Leader full name (optional)"><input value={leaderName} onChange={(event) => setLeaderName(event.target.value)} maxLength={128} autoComplete="name" disabled={leaderExistingUser} /></FormField>
           <FormField label="Leader email" required><input type="email" value={leaderEmail} onChange={(event) => setLeaderEmail(event.target.value)} maxLength={254} required /></FormField>
-          <FormField label="Leader phone number (optional)"><input type="tel" value={leaderPhoneNumber} onChange={(event) => setLeaderPhoneNumber(event.target.value)} maxLength={16} pattern="[+][1-9][0-9]{1,14}" title="Use international format, for example +254711852707" placeholder="+254711852707" autoComplete="tel" /></FormField>
+          <FormField label="Leader phone number (optional)"><input type="tel" value={leaderPhoneNumber} onChange={(event) => setLeaderPhoneNumber(event.target.value)} maxLength={16} pattern="[+][1-9][0-9]{1,14}" title="Use international format, for example +254711852707" placeholder="+254711852707" autoComplete="tel" disabled={leaderExistingUser} /></FormField>
           {!collection.items.some((unit) => unit.active && !unit.leaderContacts?.length && !unit.leaders?.length) && (
             <p className="form-hint invite-leader-empty">All active organization units already have an invited leader. Create another unit to invite a new leader.</p>
           )}
-          <button className="primary-button" disabled={saving || !leaderUnitId}>{saving ? 'Sending…' : 'Send invitation'} <span>→</span></button>
-          {leaderContactAttempted && (!leaderName.trim() || !leaderPhoneNumber.trim()) && (
+          <button className="primary-button" disabled={saving || !leaderUnitId}>{saving ? 'Working…' : leaderExistingUser ? 'Link existing user' : 'Send invitation'} <span>→</span></button>
+          {leaderContactAttempted && !leaderExistingUser && (!leaderName.trim() || !leaderPhoneNumber.trim()) && (
             <div className="callout-warning invite-contact-warning" role="alert">
               <strong>Contact details missing.</strong> The invitation will still be sent by email, but any blank name or phone number will not be available in the organization list.
             </div>
@@ -977,66 +1271,27 @@ function PerformancePage({ apiUrl }: { apiUrl: string }) {
   const products = useCollection<Product>(apiUrl, 'products')
   const units = useCollection<OrganizationUnit>(apiUrl, 'org-units')
   const targets = useCollection<Target>(apiUrl, 'targets')
-  const [metricId, setMetricId] = useState('')
-  const [orgUnitId, setOrgUnitId] = useState('')
-  const [from, setFrom] = useState(() => dateOffset(-29))
-  const [to, setTo] = useState(() => dateOffset(0))
-  const [report, setReport] = useState<PerformanceReport>()
-  const [error, setError] = useState('')
-  const [loading, setLoading] = useState(false)
+  const [eligibleProductIds, setEligibleProductIds] = useState<string[]>([])
   useEffect(() => {
-    if (!metricId && metrics.items.some((metric) => metric.active)) {
-      setMetricId(metrics.items.find((metric) => metric.active)?.id ?? '')
-    }
-  }, [metrics.items, metricId])
-
-  async function runReport(event: FormEvent) {
-    event.preventDefault()
-    setLoading(true)
-    setError('')
-    try {
-      const query = new URLSearchParams({ metricId, from, to, bucket: 'day' })
-      if (orgUnitId) query.set('orgUnitId', orgUnitId)
-      const result = await apiRequest<{ report: PerformanceReport }>(
-        apiUrl,
-        `/v1/admin/performance?${query.toString()}`,
-      )
-      setReport(result.report)
-    } catch (reason) {
-      setError(errorMessage(reason))
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  const selectedMetric = metrics.items.find((metric) => metric.id === metricId)
+    let active = true
+    void apiRequest<{ eligibleProductIds: string[] }>(apiUrl, '/v1/admin/config/targets')
+      .then((result) => { if (active) setEligibleProductIds(result.eligibleProductIds) })
+      .catch(() => { if (active) setEligibleProductIds([]) })
+    return () => { active = false }
+  }, [apiUrl])
+  const loadError = metrics.error || products.error || units.error || targets.error
   return (
-    <ResourceLayout eyebrow="WORKSPACE" title="Performance" intro="Compare measured activity over time, optionally limited to a team and its descendants." count={report?.summary.matchedEvents ?? 0} countLabel={report?.calculation?.kind === 'metric-operation' ? 'calculated periods' : 'matched events'}>
-      <form className="surface performance-filters" onSubmit={runReport}>
-        <div className="inline-fields">
-          <FormField label="Metric" required><select value={metricId} onChange={(event) => setMetricId(event.target.value)} required><option value="">Choose a metric</option>{metrics.items.filter((metric) => metric.active).map((metric) => <option key={metric.id} value={metric.id}>{metric.name} ({metric.unit})</option>)}</select></FormField>
-          <FormField label="Organization unit"><select value={orgUnitId} onChange={(event) => setOrgUnitId(event.target.value)}><option value="">Entire company</option>{units.items.filter((unit) => unit.active).map((unit) => <option key={unit.id} value={unit.id}>{unit.name}</option>)}</select></FormField>
-          <FormField label="From" required><input type="date" value={from} onChange={(event) => setFrom(event.target.value)} required /></FormField>
-          <FormField label="To" required><input type="date" value={to} onChange={(event) => setTo(event.target.value)} required /></FormField>
-        </div>
-        <button className="primary-button" disabled={loading || !metricId}>{loading ? 'Loading…' : 'Run report'} <span>↗</span></button>
-      </form>
-      {error && <ErrorBanner message={error} />}
-      {(metrics.error || products.error || units.error || targets.error) && <ErrorBanner message={metrics.error || products.error || units.error || targets.error} />}
-      {report && (
-        <section className="surface performance-results">
-          <div className="performance-total"><span className="eyebrow">TOTAL · {report.metric.name || selectedMetric?.name || 'METRIC'}</span><strong>{report.summary.value ?? '—'} <small>{report.metric.unit || selectedMetric?.unit}</small></strong><span>{report.calculation?.kind === 'metric-operation' ? `${report.summary.calculatedEvents} reporting periods calculated` : report.calculation?.kind === 'percentage-of-reference' ? `${report.summary.calculatedEvents} periods compared · ${report.calculation.zeroReferencePeriods ?? 0} zero-reference periods and ${report.calculation.missingReferencePeriods ?? 0} periods without reference data excluded` : `${report.summary.calculatedEvents} calculated of ${report.summary.matchedEvents} matching events`}</span></div>
-          <div className="table-wrap"><table><thead><tr><th>PERIOD</th><th>VALUE</th><th>EVENTS</th></tr></thead><tbody>{report.timeSeries.map((period) => <tr key={period.period}><td>{period.period}</td><td>{period.value}</td><td>{period.events}</td></tr>)}</tbody></table></div>
-        </section>
-      )}
-      {!report && !error && <div className="empty-state"><span className="empty-mark">↗</span><p>Choose a metric and date range to view your company's performance.</p></div>}
-      <CombinedProductAnalysis
+    <ResourceLayout eyebrow="WORKSPACE" title="Performance" intro="Run a report on one product, a batch of products, or a pair of products combined with arithmetic." count={0} countLabel="">
+      {loadError && <ErrorBanner message={loadError} />}
+      <PerformanceWorkspace
         apiUrl={apiUrl}
-        endpoint="/v1/admin/performance/combined"
+        scope="admin"
         metrics={metrics.items}
         products={products.items}
+        units={units.items}
         targets={targets.items}
-        organizationUnits={units.items}
+        eligibleProductIds={eligibleProductIds}
+        rootLabel="Whole company"
       />
     </ResourceLayout>
   )
@@ -1135,13 +1390,13 @@ function BillingPage({ apiUrl }: { apiUrl: string }) {
           {!billing.paymentsConfigured && (
             <div className="callout-warning">
               <strong>Online payment is not configured.</strong>
-              Billable usage remains paused until Juu configures the Pesapal payment account.
+              Invoices can still be generated. Contact Juu to arrange payment by another method.
             </div>
           )}
-          {billing.paymentsConfigured && !billing.billingEnabled && (
+          {!billing.billingEnabled && (
             <div className="callout-warning">
               <strong>Billing is not enabled.</strong>
-              Rates and payment setup may be saved, but billable usage remains paused until Juu explicitly enables billing after verifying its payment setup.
+              Rates may be saved, but usage is not yet being metered for invoices.
             </div>
           )}
           {billing.rates && (
@@ -1244,8 +1499,12 @@ function TargetsPage({ apiUrl }: { apiUrl: string }) {
     return () => { active = false }
   }, [apiUrl])
   const lookupsLoading = metrics.loading || products.loading || locations.loading || orgUnits.loading
+  const visibleTargets = collection.items.filter((item) => lookupsLoading || ![item.productId, item.referenceProductId].some((id) => {
+    const product = id ? products.items.find((entry) => entry.id === id) : undefined
+    return product !== undefined && !product.active
+  }))
   return (
-    <ResourceLayout eyebrow="WORKSPACE" title="Company targets" intro="Set the company-wide direction for products you created. Team leaders can set targets only for products targeted by their direct manager." count={collection.items.length}>
+    <ResourceLayout eyebrow="WORKSPACE" title="Company targets" intro="Set the company-wide direction for products you created. Team leaders can set targets only for the products assigned to their unit." count={visibleTargets.length}>
       <section className="surface leader-team">
         <SectionTitle title="Set a company-wide target" copy="Targets you create here apply to the whole company and determine which products the top-level team leaders may target." />
         {eligibilityError && <ErrorBanner message={`Unable to load products available for company targets: ${eligibilityError}`} />}
@@ -1268,11 +1527,11 @@ function TargetsPage({ apiUrl }: { apiUrl: string }) {
         <ResourceState
           loading={collection.loading || lookupsLoading}
           error={collection.error || metrics.error || products.error || locations.error || orgUnits.error}
-          empty={!collection.items.length}
+          empty={!visibleTargets.length}
           emptyText="No targets have been created yet. Start by setting company-wide product targets above."
           onRetry={() => { void collection.refresh(); void metrics.refresh(); void products.refresh(); void locations.refresh(); void orgUnits.refresh() }}
         />
-        <div className="resource-list">{collection.items.map((item) => {
+        <div className="resource-list">{visibleTargets.map((item) => {
           const metric = metrics.items.find((entry) => entry.id === item.metricId)
           const referenceMetric = metrics.items.find((entry) => entry.id === item.referenceMetricId)
           const referenceProduct = products.items.find((entry) => entry.id === item.referenceProductId)
@@ -1408,6 +1667,7 @@ function IntegrationKeysPage({ apiUrl }: { apiUrl: string }) {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [newKey, setNewKey] = useState('')
+  const [keyCopied, setKeyCopied] = useState(false)
   const [busy, setBusy] = useState(false)
   const refresh = useCallback(async () => {
     setLoading(true)
@@ -1426,6 +1686,7 @@ function IntegrationKeysPage({ apiUrl }: { apiUrl: string }) {
     setBusy(true)
     setError('')
     setNewKey('')
+    setKeyCopied(false)
     try {
       const result = await apiRequest<{ integrationId: string; key: string; warning: string }>(apiUrl, '/v1/admin/integration-keys', { method: 'POST' })
       setNewKey(result.key)
@@ -1434,6 +1695,16 @@ function IntegrationKeysPage({ apiUrl }: { apiUrl: string }) {
       setError(errorMessage(reason))
     } finally {
       setBusy(false)
+    }
+  }
+  async function copyKey() {
+    setKeyCopied(false)
+    setError('')
+    try {
+      await navigator.clipboard.writeText(newKey)
+      setKeyCopied(true)
+    } catch {
+      setError('Clipboard access failed. Select and copy the key manually.')
     }
   }
   async function revoke(key: IntegrationKey) {
@@ -1453,9 +1724,9 @@ function IntegrationKeysPage({ apiUrl }: { apiUrl: string }) {
     <ResourceLayout eyebrow="CONNECT" title="Integration keys" intro="Create credentials for a trusted partner server to send events into your company workspace." count={keys.filter((key) => key.active).length} countLabel="active keys">
       <div className="key-warning"><span className="notice-icon">!</span><div><strong>Keep keys on trusted servers only.</strong><p>Never place an integration key in a browser, Android app, or iPhone app. The key is shown once when created. Use a server-side secret manager and revoke keys immediately if they may have been exposed.</p></div></div>
       {error && <ErrorBanner message={error} />}
-      {newKey && <section className="surface one-time-key"><span className="eyebrow">COPY THIS KEY NOW · IT WILL NOT BE SHOWN AGAIN</span><code>{newKey}</code><button className="secondary-button" onClick={() => navigator.clipboard.writeText(newKey).catch(() => setError('Clipboard access failed. Select and copy the key manually.'))}>Copy key</button><button className="icon-button" aria-label="Dismiss key" onClick={() => setNewKey('')}>×</button></section>}
+      {newKey && <section className="surface one-time-key"><span className="eyebrow">COPY THIS KEY NOW · IT WILL NOT BE SHOWN AGAIN</span><code>{newKey}</code><button className="secondary-button" onClick={() => { void copyKey() }}>{keyCopied ? 'Copied!' : 'Copy key'}</button><span className="key-copy-status" role="status" aria-live="polite">{keyCopied ? 'Key copied to clipboard.' : ''}</span><button className="icon-button" aria-label="Dismiss key" onClick={() => { setNewKey(''); setKeyCopied(false) }}>×</button></section>}
       <section className="surface key-table">
-        <div className="table-title"><SectionTitle title="Your credentials" copy="Rotate credentials by creating a replacement, updating your partner server, then revoking the old key." /><button className="primary-button" onClick={createKey} disabled={busy}>{busy ? 'Working…' : 'Create integration key'} <span>＋</span></button></div>
+        <div className="table-title"><SectionTitle title="Your credentials" copy="One key serves all of your company's products, metrics and contracts. Rotate credentials by creating a replacement, updating your partner server, then revoking the old key." /><button className="primary-button" onClick={createKey} disabled={busy}>{busy ? 'Working…' : 'Create integration key'} <span>＋</span></button></div>
         <ResourceState loading={loading} error={error} empty={!keys.length} emptyText="No integration keys yet." onRetry={refresh} />
         {!!keys.length && <div className="table-wrap"><table><thead><tr><th>STATUS</th><th>CREATED</th><th>INTEGRATION ID</th><th /></tr></thead><tbody>{keys.map((key) => <tr key={key.integrationId}><td><span className={`status-pill ${key.active ? 'active' : 'inactive'}`}><span />{key.active ? 'Active' : 'Revoked'}</span></td><td>{formatDate(key.createdAt)}</td><td><code>{key.integrationId}</code></td><td>{key.active && <button className="text-danger" disabled={busy} onClick={() => revoke(key)}>Revoke</button>}</td></tr>)}</tbody></table></div>}
       </section>
@@ -1465,12 +1736,36 @@ function IntegrationKeysPage({ apiUrl }: { apiUrl: string }) {
 
 function DeveloperGuide({ apiUrl, contract }: { apiUrl: string; contract: EventContract }) {
   const [copyError, setCopyError] = useState('')
+  const version = contract.version || 1
+  const exampleEvent = (eventId: string, eventType: string, fields: Record<string, unknown>) => JSON.stringify({
+    contractVersion: version,
+    eventId,
+    eventType,
+    occurredAt: '2026-10-19T09:30:00Z',
+    productId: '<product ID from Juu>',
+    orgUnitId: '<team ID from Juu, optional>',
+    location: { latitude: -1.2864, longitude: 36.8172 },
+    fields,
+  }, null, 2)
+  const useCases = [
+    { title: 'Money moved', product: 'Money transfer', eventType: 'money_transfer', fields: 'amount (number, sum, KES) · fee (number, sum, KES) · channel (text, dimension)', metric: 'Revenue = fee. Value moved = amount.', send: 'one event per completed transfer', payload: exampleEvent('transfer-88213', 'money_transfer', { amount: 1500, fee: 30, channel: 'mobile' }) },
+    { title: 'Clients onboarded', product: 'Client onboarding', eventType: 'client_onboarded', fields: 'clients (number, sum, clients) · source (text, dimension)', metric: 'Clients onboarded = sum of clients, higher is better.', send: 'one event each time an agent signs someone up, with clients = 1', payload: exampleEvent('onboard-5521', 'client_onboarded', { clients: 1, source: 'field_agent' }) },
+    { title: 'Stock received', product: 'Maize flour 2 kg', eventType: 'stock_received', fields: 'units (number, sum, units) · supplier (text, dimension)', metric: 'Units received = sum of units.', send: 'one event per delivery received at a depot', payload: exampleEvent('grn-3307', 'stock_received', { units: 240, supplier: 'Mill A' }) },
+    { title: 'Stock sold or dispatched', product: 'Maize flour 2 kg', eventType: 'stock_dispatched', fields: 'units (number, sum, units)', metric: 'Units dispatched = sum of units. A second metric can subtract it from units received to show net stock movement.', send: 'one event per dispatch. Send movements, not a running balance', payload: exampleEvent('dsp-9102', 'stock_dispatched', { units: 60 }) },
+    { title: 'Stock level check', product: 'Maize flour 2 kg', eventType: 'stock_count', fields: 'units_on_hand (number, average or min, units)', metric: 'Lowest stock on hand = min of units_on_hand, lower is worse.', send: 'one event per physical stock count', payload: exampleEvent('count-412', 'stock_count', { units_on_hand: 35 }) },
+    { title: 'Field visits', product: 'Agent visits', eventType: 'visit_completed', fields: 'visits (number, sum, visits) · outcome (text, dimension)', metric: 'Visits completed = sum of visits.', send: 'one event per visit logged by a supervisor system', payload: exampleEvent('visit-7710', 'visit_completed', { visits: 1, outcome: 'follow_up_needed' }) },
+    { title: 'Complaints and resolution time', product: 'Customer care', eventType: 'complaint_resolved', fields: 'hours_to_resolve (number, average, hours)', metric: 'Average resolution time = average of hours_to_resolve, lower is better.', send: 'one event when a complaint is closed', payload: exampleEvent('case-2204', 'complaint_resolved', { hours_to_resolve: 18 }) },
+    { title: 'Training attendance', product: 'Community training', eventType: 'session_held', fields: 'attendees (number, sum, people) · topic (text, dimension)', metric: 'People trained = sum of attendees.', send: 'one event per session held', payload: exampleEvent('session-319', 'session_held', { attendees: 42, topic: 'Savings basics' }) },
+    { title: 'Deliveries', product: 'Last-mile delivery', eventType: 'delivery_completed', fields: 'minutes_taken (number, average, minutes) · on_time (true/false)', metric: 'Average delivery time = average of minutes_taken, lower is better.', send: 'one event per delivery completed', payload: exampleEvent('del-6641', 'delivery_completed', { minutes_taken: 47, on_time: true }) },
+  ]
   const sample = JSON.stringify({
     contractVersion: contract.version || 1,
     eventId: 'partner-transaction-123',
     eventType: contract.eventTypes[0]?.key ?? 'money_transfer',
     occurredAt: new Date().toISOString(),
     productId: '01234567-89ab-4cde-8fab-0123456789ab',
+    orgUnitId: '11234567-89ab-4cde-8fab-0123456789ab',
+    location: { latitude: -1.2864, longitude: 36.8172, accuracyMeters: 25 },
     fields: contract.eventTypes[0]?.fields.length
       ? Object.fromEntries(contract.eventTypes[0].fields.map((field) => [field.key, field.type === 'number' ? 1500 : field.type === 'boolean' ? true : 'example']))
       : { amount: 1500 },
@@ -1481,15 +1776,87 @@ function DeveloperGuide({ apiUrl, contract }: { apiUrl: string; contract: EventC
         <section className="surface guide-main">
           <SectionTitle title="Send events from your server" copy="The API accepts partner-server requests authenticated with an integration key." />
           <div className="guide-step"><span>1</span><div><strong>Read the active contract</strong><p>Use the admin event-contract API to get the current version and declared fields.</p><code>GET {apiUrl}/v1/admin/event-contract</code></div></div>
-          <div className="guide-step"><span>2</span><div><strong>Map existing values</strong><p>Juu-generated product, reporting-location, and organization-unit IDs come from your company admin. Include the optional <code>orgUnitId</code> on an event when your trusted backend can identify the responsible team. Use the stable custom-field keys from the contract.</p></div></div>
-          <div className="guide-step"><span>3</span><div><strong>Submit each event</strong><p>Send completed business events from your trusted server—not a public mobile or browser client.</p><pre>{`POST ${apiUrl}/v1/events\nContent-Type: application/json\nx-uppy-api-key: <server-side secret>\n\n${sample}`}</pre></div></div>
-          <div className="guide-step"><span>4</span><div><strong>Handle the response</strong><p>A successful event returns <code>202</code>. A repeated event ID returns <code>409</code>; invalid contract data returns <code>422</code>.</p></div></div>
+          <div className="guide-step"><span>2</span><div><strong>Map existing values</strong><p>Juu-generated product, reporting-location, and organization-unit IDs come from your company admin. You integrate once for the whole company, so do not hard-code a team. Either send the event's GPS <code>location</code> and let Juu choose the team, or include <code>orgUnitId</code> yourself, looked up per event from something your system already knows (agent, till, branch or county code). Events that end up with no team appear only in company-wide reports. Use the stable custom-field keys from the contract.</p></div></div>
+          <div className="guide-step"><span>3</span><div><strong>Add the sender location</strong><p>When the contract allows it, send <code>location</code> with <code>latitude</code> (−90 to 90), <code>longitude</code> (−180 to 180), and optional <code>accuracyMeters</code> as numbers. Use <code>locationId</code> separately for a branch or service point. The contract can make either location required, optional, or disabled.</p></div></div>
+          <div className="guide-step"><span>4</span><div><strong>Submit each event</strong><p>Send completed business events from your trusted server—not a public mobile or browser client.</p><pre>{`POST ${apiUrl}/v1/events\nContent-Type: application/json\nx-uppy-api-key: <server-side secret>\n\n${sample}`}</pre></div></div>
+          <div className="guide-step"><span>5</span><div><strong>Handle the response</strong><p>A successful event returns <code>202</code>. A repeated event ID returns <code>409</code>; invalid contract data returns <code>422</code>.</p></div></div>
+          <div className="guide-step"><span>6</span><div><strong>See it in reports</strong><p>Performance reports can filter events to a selected map area by GPS. Map dots are grouped into cells of roughly 200 m and show the cell centre, never the exact coordinates, so events within about 200 m merge into one dot.</p></div></div>
         </section>
         <aside className="surface guide-side">
-          <span className="guide-side-icon">◈</span><p className="eyebrow">PRIVACY BY DESIGN</p><h3>Only send what analysis needs.</h3><p>GPS is an optional standard field. The partner app must obtain permission and supply it. Do not send names, phone numbers, recipient identity, or other direct identifiers for map views.</p>
+          <span className="guide-side-icon">◈</span><p className="eyebrow">PRIVACY BY DESIGN</p><h3>Only send what analysis needs.</h3><p>GPS is an optional standard field. The partner app must obtain permission and supply it. Even if you send names, phone numbers or other identifiers, they are never shown on the map, because of our data safety measures. They can only be obtained from the Juu database through legal means.</p>
           <div className="guide-divider" /><strong>SDKs are on the roadmap</strong><p>Android, iOS, and web SDKs will follow a secure short-lived credential design. This API key is only for trusted server integrations.</p>
         </aside>
       </div>
+      <section className="surface guide-main guide-explain">
+        <SectionTitle title="Step by step: from setup to reports" copy="Follow these in order. Each step depends on the one before it." />
+        <div className="guide-step"><span>1</span><div><strong>Build the organization (CEO)</strong><p>Open Organization and create your first-level units, such as regions or branches. Give each a jurisdiction and tick the products it may work with (you can also do this after creating products), then invite one leader per unit. Each leader selects a direct child unit in their reporting tree and assigns it a subset of their own products and a jurisdiction. Each leader signs in with their own account, sees only their unit and its descendants, and can create only direct child units under their own unit and invite the next-level leader there.</p></div></div>
+        <div className="guide-step"><span>2</span><div><strong>Create products (CEO only)</strong><p>Open Products and add each thing you track results for. Juu gives each product an ID. Team leaders cannot create products; they see only the products assigned to their unit through the cascade (the CEO assigns to first-level units in Organization; each leader sub-assigns to their direct children; a unit can never receive a product its parent does not hold, and unassigned products are visible only to the CEO). New events must use a product assigned to the event's organization unit. An active organization unit must exist first. If you deactivate a product, it disappears from the console together with its event types, metrics and targets, and new events for it are rejected. The stored data is kept for history.</p></div></div>
+        <div className="guide-step"><span>3</span><div><strong>Add reporting locations (optional)</strong><p>Branches or regions can scope targets and group reports.</p></div></div>
+        <div className="guide-step"><span>4</span><div><strong>Publish the event contract</strong><p>Open Event contract, define each event type and its fields, and link every event type to at least one product. Every publish creates a new version, so earlier events keep their meaning.</p></div></div>
+        <div className="guide-step"><span>5</span><div><strong>Define metrics</strong><p>Open Metrics, pick an event type, a numeric measure field (or two combined), an aggregation, and whether higher or lower is better. Metrics cannot be edited later. Create a replacement instead.</p></div></div>
+        <div className="guide-step"><span>6</span><div><strong>Set targets</strong><p>The CEO sets company-wide targets for products they created. Each leader can then target only products assigned to their own unit.</p></div></div>
+        <div className="guide-step"><span>7</span><div><strong>Generate the secret key</strong><p>Open Integration keys and choose Create integration key. The secret is shown once, so copy it immediately. <b>One key serves your whole company.</b> It is not tied to any product, metric, event type or contract version, because each event names its own <code>productId</code>, <code>eventType</code> and <code>contractVersion</code>. You can create several keys, for example one per partner system, so each can be revoked or rotated separately, but you never need a key per product.</p></div></div>
+        <div className="guide-step"><span>8</span><div><strong>Store the key in your backend</strong><p>Keep it in your server's secret store or environment variables and send it in the <code>x-uppy-api-key</code> header. Never put it in a web page or mobile app. To rotate, create a new key, deploy it, then revoke the old one.</p></div></div>
+        <div className="guide-step"><span>9</span><div><strong>Integrate event creation</strong><p>From your server, send one <code>POST {apiUrl}/v1/events</code> for each completed activity, as explained above, using the product ID, event type, current contract version, a unique <code>eventId</code> and your contract fields.</p></div></div>
+        <div className="guide-step"><span>10</span><div><strong>Send events and generate data</strong><p>A successful event returns <code>202</code>. A repeated <code>eventId</code> returns <code>409</code>, invalid data <code>422</code>, and an unknown or revoked key <code>401</code>. Ingestion also needs Juu billing to be active, and it pauses with <code>402</code> while an invoice is overdue.</p></div></div>
+        <div className="guide-step"><span>11</span><div><strong>View reports</strong><p>Open Performance. The CEO sees company-wide results and can filter by unit. Each leader sees only their own unit and its descendants. Reports show trends, comparisons, map areas rounded to about 200 m, and actual versus target where an eligible target exists. Events sent without <code>orgUnitId</code> appear only in company-wide reports.</p></div></div>
+      </section>
+      <section className="surface guide-main guide-explain">
+        <SectionTitle title="Juu is not just about money" copy="Any countable or measurable business activity can be tracked: clients onboarded, stock received, visits made, complaints resolved, training sessions held, delivery times and more." />
+        <div className="guide-step"><span>A</span><div><strong>The four things you set up, in order</strong>
+          <p><b>1. Product</b> is the thing you track results for. It can be a sold item, a service, a programme or an activity, such as “Money transfer”, “Client onboarding” or “Maize flour 2 kg”. Create it in Products and Juu gives it an ID.</p>
+          <p><b>2. Event type and fields (the contract)</b> describe what one record of that activity looks like. An event type is a kind of happening, such as <code>client_onboarded</code>. A field is one value you record about it, such as <code>clients</code> or <code>amount</code>. Start small: one event type with one number field is enough.</p>
+          <p><b>3. Metric</b> is the headline number Juu shows, such as “Clients onboarded this month”. You pick a field, a rule (sum, average, minimum, maximum or count) and whether higher or lower is better.</p>
+          <p><b>4. Events</b> are the records your server sends each time the activity happens. Every event is one row of evidence that feeds a metric.</p></div></div>
+        <div className="guide-step"><span>B</span><div><strong>Reading the request, bit by bit</strong>
+          <p><code>POST {apiUrl}/v1/events</code> sends one new event to Juu. Use <code>POST</code> because you are creating a record.</p>
+          <p><code>Content-Type: application/json</code> tells Juu the body is JSON.</p>
+          <p><code>x-uppy-api-key</code> is your secret integration key, created under Integration keys. Keep it on your server only. Never put it in a mobile app or web page.</p>
+          <p><code>contractVersion</code> is the version of your contract that the event follows. Use the current version, shown in the sample above. If you change the contract later, the version number goes up and older events keep their meaning.</p>
+          <p><code>eventId</code> is your own unique ID for this event, such as your transaction or record number. If you send the same <code>eventId</code> twice, Juu rejects the second with <code>409</code>, so retries never double count.</p>
+          <p><code>eventType</code> is the key of the event type from your contract, such as <code>client_onboarded</code>. It must match exactly.</p>
+          <p><code>occurredAt</code> is when the activity actually happened, as an ISO 8601 time with a time zone, such as <code>2026-10-19T13:48:12Z</code>. Reports place the event on this date, not on the day you sent it.</p>
+          <p><code>productId</code> is the Juu product the event belongs to. It must be linked to this event type.</p>
+          <p><code>orgUnitId</code> (optional) is the team or region responsible. If you leave it out but send <code>location</code>, Juu places the event in the deepest team whose jurisdiction contains the point and which holds the product (Kenyan counties and sub-counties only). Without either, the event counts in company-wide reports but not in team reports. A supplied <code>orgUnitId</code> always wins over GPS.</p>
+          <p><code>locationId</code> (optional) is an optional ID of a branch or service point already registered with Juu. Most integrations can omit it and use <code>orgUnitId</code> instead.</p>
+          <p><code>location</code> (optional) is where the activity took place: <code>latitude</code>, <code>longitude</code> and optionally <code>accuracyMeters</code>. It powers the map. Juu shows only a dot rounded to about 200 m, never the exact point, and no personal details.</p>
+          <p><code>fields</code> holds your own values, using the keys from your contract. Numbers are sent as numbers (<code>1500</code>), true or false as <code>true</code> or <code>false</code>, and text in quotes. Unknown or missing required keys are rejected with <code>422</code>.</p></div></div>
+        <div className="guide-step"><span>C</span><div><strong>Rules of thumb that make setup easy</strong>
+          <p>To count things, send a number field with the value <code>1</code> on each event, and use the sum rule.</p>
+          <p>For a total, such as money or units, use sum. For a typical value, such as minutes taken, use average. For the lowest or highest, use minimum or maximum.</p>
+          <p>For stock, send movements (units received, units dispatched) rather than a running balance. Juu can subtract one metric from another. If you do send a stock count, use minimum or average rather than sum.</p>
+          <p>Use a text field (a dimension) for ways you want to split results, such as channel, supplier or source. Identifiers such as names or phone numbers are never shown on the map and can only be obtained from the Juu database through legal means.</p>
+          <p>Keys use lowercase letters, digits and underscores, start with a letter, and are at most 64 characters, such as <code>units_on_hand</code>. Choose the display name and unit carefully, because that is what your users see on charts.</p>
+          <p><b>Limits:</b> a contract can have up to 50 event types, each event type up to 50 fields, and up to 250 fields in total. One event can be at most 350 KB. Each field is a number, text or true/false value.</p>
+          <p><b>Reserved names:</b> you cannot use <code>contract_version</code>, <code>event_id</code>, <code>event_type</code>, <code>occurred_at</code>, <code>product_id</code>, <code>location_id</code> or <code>location</code> as field keys.</p>
+          <p><b>Strict matching:</b> an event must include every field the contract marks as required, and a key that is not in the contract is rejected with <code>422</code>. Adding or changing fields creates a new contract version, so send the new <code>contractVersion</code> after you publish it.</p></div></div>
+      </section>
+      <section className="surface guide-main guide-explain">
+        <SectionTitle title="Where each value in the event comes from" copy="Some values you copy once from the Juu dashboard. Others your own company system produces for every event." />
+        <div className="guide-step"><span>◇</span><div><strong>Copy from the Juu dashboard (once, then keep in your backend configuration)</strong>
+          <p><code>productId</code>: open <b>Products</b>. The ID is printed under each product's name. Copy the ID of the product the event belongs to. Your system should keep a small lookup from its own product or service to this ID.</p>
+          <p><code>orgUnitId</code> (optional): open <b>Organization</b> and select the team in the reporting tree. Its <b>Unit ID</b> is shown in the details. You integrate once for the whole company, not once per team. Either omit it and send <code>location</code> so Juu attributes the event by GPS (the response then returns <code>attributedOrgUnitId</code>), or look it up per event from your own agent, till, branch or county code. For example, one M-Pesa integration can serve Mombasa and Marsabit: a Mombasa transaction reaches the Mombasa county manager and a Marsabit one reaches Marsabit's. A supplied ID must belong to a team that holds the product, and it always wins over GPS. GPS attribution works for Kenyan county and sub-county jurisdictions; other jurisdictions need an explicit ID.</p>
+          <p><code>eventType</code> and the field keys inside <code>fields</code>: open <b>Event contract</b>. Use each event type's key and its field keys exactly as written.</p>
+          <p><code>contractVersion</code>: open <b>Event contract</b>. The active version is shown at the top, for example <b>v{version}</b>. Update the number in your backend whenever you publish a new contract. A server can also read it from <code>GET {apiUrl}/v1/admin/event-contract</code>, but that call needs a signed-in admin, not the integration key.</p>
+          <p><code>x-uppy-api-key</code> header: open <b>Integration keys</b> and create a key. It is shown only once.</p></div></div>
+        <div className="guide-step"><span>◇</span><div><strong>Generated by your own company system (new for every event)</strong>
+          <p><code>eventId</code>: your own unique reference for this activity, such as the transaction, receipt or case number. Juu does not issue it. Reusing one returns <code>409</code>.</p>
+          <p><code>occurredAt</code>: the time your system recorded the activity, as an ISO 8601 time with a time zone.</p>
+          <p><code>fields</code> values (for example <code>amount</code>, <code>fee</code>, <code>channel</code>): the real values from your own record of the activity.</p>
+          <p><code>location</code> (optional): the latitude and longitude your app or device captured at the time. Juu never works it out for you.</p>
+          <p>The example payloads below use placeholders such as <code>&lt;product ID from Juu&gt;</code>. Replace each placeholder with the ID copied from the page named above.</p></div></div>
+      </section>
+      <section className="surface guide-main guide-explain">
+        <SectionTitle title="Examples you can copy" copy="Each example shows what to create in Juu, then the event your server sends. Replace the placeholder IDs with the real ones from Products and Organization." />
+        {useCases.map((useCase) => (
+          <div className="guide-step guide-example" key={useCase.eventType}><span>◆</span><div>
+            <strong>{useCase.title}</strong>
+            <p><b>Product:</b> {useCase.product}<br /><b>Event type:</b> <code>{useCase.eventType}</code><br /><b>Fields:</b> {useCase.fields}<br /><b>Metric:</b> {useCase.metric}<br /><b>When to send:</b> {useCase.send}</p>
+            <pre>{useCase.payload}</pre>
+          </div></div>
+        ))}
+        <div className="guide-step"><span>✓</span><div><strong>Not sure where to start?</strong><p>Pick the one number your leadership asks about every week. Create one product, one event type with one field, and one metric. Send a few test events, check the chart, then add more fields and event types as you need them, within the limits above. Changes to a contract create a new version, so earlier results never change.</p></div></div>
+      </section>
       <div className="api-url-card"><span className="api-url-mark">↗</span><span><strong>API base URL</strong><small>Use this base URL for your backend integration.</small></span><code>{apiUrl}</code><button className="secondary-button" onClick={() => navigator.clipboard.writeText(apiUrl).then(() => setCopyError('')).catch(() => setCopyError('Clipboard access failed. Select and copy the URL manually.'))}>Copy</button></div>
       {copyError && <p className="copy-error" role="alert">{copyError}</p>}
     </ResourceLayout>

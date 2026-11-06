@@ -1,6 +1,7 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { Fragment, useEffect, useState, type FormEvent } from 'react'
 import { apiRequest } from './api'
 import { applyCombinedOperation, combineReportGroups, type CombinedOperator, type CombinedResult } from './combinedAnalysis'
+import type { GeoBoundaryGeometry, GeoBoundarySelection } from './GeoBoundaryPicker'
 
 type Metric = {
   id: string
@@ -22,7 +23,7 @@ type Target = {
   targetMode?: 'fixed' | 'percentage'
   active: boolean
 }
-type OrganizationUnit = { id: string; name: string; active: boolean }
+type OrganizationUnit = { id: string; name: string; jurisdiction?: GeoBoundarySelection; active: boolean }
 type Report = {
   metric: { unit: string }
   summary: { value: number | null }
@@ -62,6 +63,11 @@ export function CombinedProductAnalysis({
   organizationUnits,
   fixedOrgUnitId,
   fixedOrgUnitName,
+  selectedOrgUnitId,
+  onOrgUnitChange,
+  locationGeometry,
+  geographySelection,
+  geographyFilterValid = true,
 }: {
   apiUrl: string
   endpoint: '/v1/admin/performance/combined' | '/v1/leader/performance/combined'
@@ -71,12 +77,19 @@ export function CombinedProductAnalysis({
   organizationUnits?: OrganizationUnit[]
   fixedOrgUnitId?: string
   fixedOrgUnitName?: string
+  selectedOrgUnitId?: string
+  onOrgUnitChange?: (orgUnitId: string) => void
+  locationGeometry?: GeoBoundaryGeometry
+  geographySelection?: GeoBoundarySelection
+  geographyFilterValid?: boolean
 }) {
   const eventMetrics = metrics.filter((metric) => metric.active && !metric.calculation)
   const activeProducts = products.filter((product) => product.active)
   const defaultMetricId = eventMetrics[0]?.id ?? ''
   const defaultProductId = activeProducts[0]?.id ?? ''
-  const [orgUnitId, setOrgUnitId] = useState(fixedOrgUnitId ?? '')
+  const [localOrgUnitId, setLocalOrgUnitId] = useState(fixedOrgUnitId ?? '')
+  const orgUnitId = selectedOrgUnitId ?? localOrgUnitId
+  const [bucket, setBucket] = useState<'day' | 'week' | 'month' | 'quarter' | 'year'>('day')
   const [from, setFrom] = useState(() => dateOffset(-29))
   const [to, setTo] = useState(() => dateOffset(0))
   const [operator, setOperator] = useState<Operator>('subtract')
@@ -85,11 +98,28 @@ export function CombinedProductAnalysis({
   const [result, setResult] = useState<CombinedResult>()
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+  const selectedOrganizationUnit = organizationUnits?.find((unit) => unit.id === orgUnitId)
+  const targetGeographyMatches = !locationGeometry ||
+    Boolean(selectedOrganizationUnit?.jurisdiction?.boundaryId === geographySelection?.boundaryId)
 
   useEffect(() => {
-    if (!fixedOrgUnitId) return
-    setOrgUnitId(fixedOrgUnitId)
-  }, [fixedOrgUnitId])
+    if (selectedOrgUnitId !== undefined || !fixedOrgUnitId) return
+    setLocalOrgUnitId(fixedOrgUnitId)
+  }, [fixedOrgUnitId, selectedOrgUnitId])
+
+  useEffect(() => {
+    setLeft((parts) => parts.map((part) => ({ ...part, targetId: '' })))
+    setRight((parts) => parts.map((part) => ({ ...part, targetId: '' })))
+    setResult(undefined)
+  }, [orgUnitId, geographySelection?.boundaryId])
+
+  function changeOrgUnit(id: string) {
+    if (onOrgUnitChange) onOrgUnitChange(id)
+    else setLocalOrgUnitId(id)
+    setLeft((parts) => parts.map((part) => ({ ...part, targetId: '' })))
+    setRight((parts) => parts.map((part) => ({ ...part, targetId: '' })))
+    setResult(undefined)
+  }
 
   useEffect(() => {
     if (!defaultMetricId || !defaultProductId) return
@@ -117,6 +147,10 @@ export function CombinedProductAnalysis({
 
   async function runAnalysis(event: FormEvent) {
     event.preventDefault()
+    if (!geographyFilterValid) {
+      setError('Choose a listed geography or clear the location filter before running combined analysis.')
+      return
+    }
     setLoading(true)
     setError('')
     setResult(undefined)
@@ -142,11 +176,12 @@ export function CombinedProductAnalysis({
         body: {
           from,
           to,
-          bucket: 'day',
+          bucket,
           operator,
           left: left.map(({ metricId, productId }) => ({ metricId, productId })),
           right: right.map(({ metricId, productId }) => ({ metricId, productId })),
-          ...(!fixedOrgUnitId && orgUnitId ? { orgUnitId } : {}),
+          ...(orgUnitId ? { orgUnitId } : {}),
+          ...(locationGeometry ? { locationGeometry } : {}),
         },
       })
       const reports = response.reports
@@ -170,6 +205,7 @@ export function CombinedProductAnalysis({
   }
 
   function selectedTargetTotal(parts: Part[]): number | undefined {
+    if (!targetGeographyMatches) return undefined
     const selectedTargets = parts.map((part) =>
       partTargets(targets, part, from, to, orgUnitId).find((target) => target.id === part.targetId),
     )
@@ -193,12 +229,14 @@ export function CombinedProductAnalysis({
 
   return (
     <section className="surface combined-analysis">
-      <div className="section-title"><div><h2>Combined product analysis</h2><p>Group product metrics on each side, then compare the groups for the same reporting periods. This is an ad hoc view; it does not create or change targets. Each group supports up to 20 selections.</p></div></div>
+      <div className="section-title"><div><h2>Pair products</h2><p>Pick products on the left side and others on the right, then choose add, subtract, multiply or divide between them, for example revenue from products A, B and C minus expenses from products G, K and P gives profit. This is an ad hoc view; it does not create or change targets. Each side supports up to 20 selections.</p></div></div>
       <form className="stack-form" onSubmit={runAnalysis}>
         <div className="inline-fields">
-          {fixedOrgUnitId
+          {organizationUnits && (fixedOrgUnitId && !onOrgUnitChange && selectedOrgUnitId === undefined
             ? <div className="form-field"><span>Organization unit</span><input value={fixedOrgUnitName ?? 'Your assigned unit'} readOnly /></div>
-            : organizationUnits && <label className="form-field"><span>Organization unit</span><select value={orgUnitId} onChange={(event) => { setOrgUnitId(event.target.value); setLeft((parts) => parts.map((part) => ({ ...part, targetId: '' }))); setRight((parts) => parts.map((part) => ({ ...part, targetId: '' }))); setResult(undefined) }}><option value="">Entire company</option>{organizationUnits.filter((unit) => unit.active).map((unit) => <option key={unit.id} value={unit.id}>{unit.name}</option>)}</select></label>}
+            : <label className="form-field"><span>Assigned team jurisdiction</span><select value={orgUnitId} onChange={(event) => changeOrgUnit(event.target.value)}>{!fixedOrgUnitId && <option value="">All teams and unassigned events</option>}{organizationUnits.filter((unit) => unit.active).map((unit) => <option key={unit.id} value={unit.id}>{unit.name}</option>)}</select></label>)}
+          <label className="form-field"><span>Reporting interval</span><select value={bucket} onChange={(event) => { setBucket(event.target.value as typeof bucket); setResult(undefined) }}><option value="day">Daily · up to 90 days</option><option value="week">Weekly · up to 10 years</option><option value="month">Monthly · up to 10 years</option><option value="quarter">Quarterly · up to 10 years</option><option value="year">Annually · up to 10 years</option></select></label>
+          {locationGeometry && <p className="form-hint">The selected GPS geography filter is applied to every metric in both groups.</p>}
           <label className="form-field"><span>From</span><input type="date" value={from} onChange={(event) => { setFrom(event.target.value); setLeft((parts) => parts.map((part) => ({ ...part, targetId: '' }))); setRight((parts) => parts.map((part) => ({ ...part, targetId: '' }))); setResult(undefined) }} required /></label>
           <label className="form-field"><span>To</span><input type="date" value={to} onChange={(event) => { setTo(event.target.value); setLeft((parts) => parts.map((part) => ({ ...part, targetId: '' }))); setRight((parts) => parts.map((part) => ({ ...part, targetId: '' }))); setResult(undefined) }} required /></label>
         </div>
@@ -207,24 +245,41 @@ export function CombinedProductAnalysis({
             { name: 'left' as const, title: 'First group', parts: left, setParts: setLeft },
             { name: 'right' as const, title: 'Second group', parts: right, setParts: setRight },
           ]).map(({ name, title, parts, setParts }) => (
-            <div className="combined-group" key={name}>
+            <Fragment key={name}>
+              {name === 'right' && (
+                <div className="combined-operator-picker" role="group" aria-label="Operation between the two groups">
+                  {([['add', '+', 'Add'], ['subtract', '−', 'Subtract'], ['multiply', '×', 'Multiply'], ['divide', '÷', 'Divide']] as const).map(([value, symbol, label]) => (
+                    <button
+                      type="button"
+                      key={value}
+                      className={operator === value ? 'selected' : ''}
+                      aria-pressed={operator === value}
+                      title={label}
+                      onClick={() => { setOperator(value); setResult(undefined) }}
+                    >{symbol}<small>{label}</small></button>
+                  ))}
+                </div>
+              )}
+            <div className="combined-group">
               <h3>{title}</h3>
               {parts.map((part, index) => (
                 <div className="combined-part" key={`${name}-${index}`}>
                   <label className="form-field"><span>Metric</span><select value={part.metricId} onChange={(event) => updatePart(name, index, { metricId: event.target.value })} required><option value="">Choose metric</option>{eventMetrics.map((metric) => <option key={metric.id} value={metric.id}>{metric.name} ({metric.unit})</option>)}</select></label>
                   <label className="form-field"><span>Product</span><select value={part.productId} onChange={(event) => updatePart(name, index, { productId: event.target.value })} required><option value="">Choose product</option>{activeProducts.map((product) => <option key={product.id} value={product.id}>{product.name}</option>)}</select></label>
-                  <label className="form-field"><span>Saved fixed target (optional)</span><select value={part.targetId} onChange={(event) => updatePart(name, index, { targetId: event.target.value })}><option value="">No target selected</option>{partTargets(targets, part, from, to, orgUnitId).map((target) => <option key={target.id} value={target.id}>{target.targetValue} · {target.period ?? 'target'}</option>)}</select></label>
+                  <label className="form-field"><span>Saved fixed target (optional)</span><select value={part.targetId} onChange={(event) => updatePart(name, index, { targetId: event.target.value })}><option value="">No target selected</option>{(targetGeographyMatches ? partTargets(targets, part, from, to, orgUnitId) : []).map((target) => <option key={target.id} value={target.id}>{target.targetValue} · {target.period ?? 'target'}</option>)}</select></label>
                   <button className="text-danger" type="button" disabled={parts.length === 1} onClick={() => setParts((current) => current.filter((_, itemIndex) => itemIndex !== index))}>Remove</button>
                 </div>
               ))}
               <button className="secondary-button" type="button" disabled={parts.length >= maxSelectionsPerGroup} onClick={() => setParts((current) => [...current, newPart()])}>Add metric and product</button>
             </div>
+            </Fragment>
           ))}
         </div>
-        <label className="form-field combined-operator"><span>Compare groups</span><select value={operator} onChange={(event) => { setOperator(event.target.value as Operator); setResult(undefined) }}><option value="add">Add (+)</option><option value="subtract">Subtract (−)</option><option value="multiply">Multiply (×)</option><option value="divide">Divide (÷)</option></select></label>
-        {incompatibleUnits && <p className="callout-warning" role="alert">Each group must use one unit. Addition and subtraction also require the two groups to use the same unit.</p>}
+        {incompatibleUnits &&  <p className="callout-warning" role="alert">Each group must use one unit. Addition and subtraction also require the two groups to use the same unit.</p>}
+        {locationGeometry && !targetGeographyMatches && <p className="form-hint">Saved targets are not compared because they are not allocated to the selected GPS geography.</p>}
+        {!geographyFilterValid && <p className="form-hint" role="status">Choose a listed geography or clear the location filter before running.</p>}
         {!orgUnitId && !fixedOrgUnitId && <p className="form-hint">Select an organization unit to compare against its saved fixed targets. Percentage targets remain available in the existing saved-target report flow.</p>}
-        <button className="primary-button" disabled={loading || !eventMetrics.length || !activeProducts.length || from > to}>{loading ? 'Calculating…' : 'Run combined analysis'} <span>↗</span></button>
+        <button className="primary-button" disabled={loading || !eventMetrics.length || !activeProducts.length || from > to || !geographyFilterValid}>{loading ? 'Calculating…' : 'Run combined analysis'} <span>↗</span></button>
       </form>
       {error && <div className="error-banner" role="alert"><span>!</span>{error}</div>}
       {result && (
@@ -232,10 +287,72 @@ export function CombinedProductAnalysis({
           <div className="combined-total"><span>COMBINED RESULT</span><strong>{result.value ?? '—'} <small>{result.unit}</small></strong><p>{result.left.value} {result.left.unit} {operatorSymbol(operator)} {result.right.value} {result.right.unit}</p></div>
           {combinedTarget !== undefined && result.value !== null && <div className="combined-total"><span>SAVED TARGET COMPARISON</span><strong>{targetVariance === undefined ? '—' : targetVariance} <small>{result.unit} variance</small></strong><p>Combined target: {combinedTarget} {result.unit}. A positive or negative variance is shown without changing your target.</p></div>}
           {combinedTarget === undefined && (left.some((part) => part.targetId) || right.some((part) => part.targetId)) && <p className="form-hint">Select a matching fixed target for every item on both sides to calculate a combined target variance.</p>}
+          {result.timeSeries.length > 0 && operator !== 'multiply' && operator !== 'divide' && leftUnits.size === 1 && rightUnits.size === 1 && [...leftUnits][0] === [...rightUnits][0] && (
+            <CombinedTrendChart result={result} />
+          )}
+          {(operator === 'multiply' || operator === 'divide' || leftUnits.size !== 1 || rightUnits.size !== 1 || [...leftUnits][0] !== [...rightUnits][0]) && (
+            <p className="form-hint">A shared-scale comparison chart is hidden because the selected operation combines values that are not directly comparable on one scale. The period table keeps the original values and units.</p>
+          )}
           <div className="table-wrap"><table><thead><tr><th>PERIOD</th><th>FIRST GROUP</th><th>SECOND GROUP</th><th>RESULT</th></tr></thead><tbody>{result.timeSeries.map((period) => <tr key={period.period}><td>{period.period}</td><td>{period.left}</td><td>{period.right}</td><td>{period.value ?? '—'}</td></tr>)}</tbody></table></div>
           {result.timeSeries.length === 0 && <p className="form-hint">No activity matched these selections and dates.</p>}
         </div>
       )}
+    </section>
+  )
+}
+
+function CombinedTrendChart({ result }: { result: CombinedResult }) {
+  const values = result.timeSeries.flatMap((period) => [
+    period.left,
+    period.right,
+    ...(period.value === null ? [] : [period.value]),
+  ])
+  const minimum = Math.min(...values)
+  const maximum = Math.max(...values)
+  const span = maximum - minimum || Math.abs(maximum) || 1
+  const x = (index: number) => result.timeSeries.length < 2
+    ? 46
+    : 46 + index * (668 / (result.timeSeries.length - 1))
+  const y = (value: number) => 204 - ((value - (minimum - span * 0.1)) / (span * 1.2)) * 170
+  const path = (select: (period: CombinedResult['timeSeries'][number]) => number | null) => {
+    let hasPreviousValue = false
+    return result.timeSeries.map((period, index) => {
+      const value = select(period)
+      if (value === null) {
+        hasPreviousValue = false
+        return ''
+      }
+      const command = hasPreviousValue ? 'L' : 'M'
+      hasPreviousValue = true
+      return `${command}${x(index).toFixed(1)} ${y(value).toFixed(1)}`
+    }).join(' ')
+  }
+
+  return (
+    <section className="combined-trend-card">
+      <div className="performance-chart-heading"><div><h3>Group comparison over time</h3><p>Actual values use the same {result.left.unit} scale.</p></div></div>
+      <div className="combined-trend-legend"><span><i className="combined-line-left" /> First group</span><span><i className="combined-line-right" /> Second group</span><span><i className="combined-line-result" /> Result</span></div>
+      <svg className="performance-trend-chart" viewBox="0 0 760 240" role="img" aria-label="Combined product group comparison over time">
+        {[0, 1, 2, 3].map((tick) => {
+          const value = minimum - span * 0.1 + span * 1.2 * tick / 3
+          const tickY = y(value)
+          return <g key={tick}><line x1="46" x2="714" y1={tickY} y2={tickY} className="chart-gridline" /><text x="40" y={tickY - 5} textAnchor="end" className="chart-axis-label">{value.toFixed(1)}</text></g>
+        })}
+        <path d={path((period) => period.left)} className="combined-series-left" />
+        <path d={path((period) => period.right)} className="combined-series-right" />
+        <path d={path((period) => period.value)} className="combined-series-result" />
+        {result.timeSeries.map((period, index) => (
+          <g key={period.period}>
+            <circle cx={x(index)} cy={y(period.left)} r="3.5" className="combined-point-left"><title>{`${period.period}: first group ${period.left} ${result.left.unit}`}</title></circle>
+            <circle cx={x(index)} cy={y(period.right)} r="3.5" className="combined-point-right"><title>{`${period.period}: second group ${period.right} ${result.right.unit}`}</title></circle>
+            {period.value !== null && <circle cx={x(index)} cy={y(period.value)} r="3.5" className="combined-point-result"><title>{`${period.period}: result ${period.value} ${result.unit}`}</title></circle>}
+          </g>
+        ))}
+        {result.timeSeries.map((period, index) => (index === 0 || index === result.timeSeries.length - 1 ||
+          index === Math.floor(result.timeSeries.length / 2)) && (
+          <text key={period.period} x={x(index)} y="232" textAnchor="middle" className="chart-axis-label">{period.period}</text>
+        ))}
+      </svg>
     </section>
   )
 }

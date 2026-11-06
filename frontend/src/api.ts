@@ -11,6 +11,13 @@ export class ApiError extends Error {
   }
 }
 
+export type WorkspaceContext = { companyId?: string; orgUnitId?: string }
+let workspaceContext: WorkspaceContext = {}
+
+export function setWorkspaceContext(context: WorkspaceContext): void {
+  workspaceContext = context
+}
+
 export async function apiRequest<T>(
   apiUrl: string,
   path: string,
@@ -24,11 +31,14 @@ export async function apiRequest<T>(
     method: options.method ?? 'GET',
     headers: {
       authorization: token,
+      ...(workspaceContext.companyId ? { 'x-juu-company-id': workspaceContext.companyId } : {}),
+      ...(workspaceContext.orgUnitId ? { 'x-juu-org-unit-id': workspaceContext.orgUnitId } : {}),
       ...(options.body === undefined ? {} : { 'content-type': 'application/json' }),
     },
     ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
   })
 
+  const requestPath = new URL(response.url || path, 'http://localhost').pathname
   const text = await response.text()
   let result: unknown
   try {
@@ -37,7 +47,7 @@ export async function apiRequest<T>(
     const requestId = response.headers.get('x-amzn-requestid') ?? undefined
     console.error('Juu API returned an unreadable response', {
       method: options.method ?? 'GET',
-      path: new URL(path, apiUrl).pathname,
+      path: requestPath,
       status: response.status,
       requestId,
     })
@@ -56,7 +66,7 @@ export async function apiRequest<T>(
       : response.headers.get('x-amzn-requestid') ?? response.headers.get('x-amz-apigw-id') ?? undefined
     const diagnostic = {
       method: options.method ?? 'GET',
-      path: new URL(path, apiUrl).pathname,
+      path: requestPath,
       status: response.status,
       message,
       details,

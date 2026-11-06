@@ -16,6 +16,7 @@ export type OrganizationUnit = {
   type: string
   active: boolean
   jurisdiction?: OrganizationUnitJurisdiction
+  assignedProductIds?: string[]
 }
 
 export function getUnitSubtreeIds(units: OrganizationUnit[], rootId: string): string[] {

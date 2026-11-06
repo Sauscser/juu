@@ -86,13 +86,24 @@ export type OrganizationUnitInput = {
   parentUnitId?: string
   active?: boolean
   jurisdiction?: OrganizationUnitJurisdiction
+  assignedProductIds?: string[]
 }
 export type ConfigurationResource = 'products' | 'locations' | 'metrics' | 'targets' | 'org-units'
 
 export function validateOrganizationUnit(input: unknown): string[] {
   if (!isRecord(input)) return ['Organization unit must be an object']
   const errors: string[] = []
-  rejectUnknownKeys(input, ['name', 'type', 'parentUnitId', 'active', 'jurisdiction'], 'organizationUnit', errors)
+  rejectUnknownKeys(input, ['name', 'type', 'parentUnitId', 'active', 'jurisdiction', 'assignedProductIds'], 'organizationUnit', errors)
+  if (input.assignedProductIds !== undefined) {
+    if (!Array.isArray(input.assignedProductIds) || input.assignedProductIds.length > 200) {
+      errors.push('assignedProductIds must be an array of at most 200 product IDs')
+    } else {
+      input.assignedProductIds.forEach((value, index) => validateId(value, `assignedProductIds[${index}]`, errors))
+      if (new Set(input.assignedProductIds).size !== input.assignedProductIds.length) {
+        errors.push('assignedProductIds must not contain duplicates')
+      }
+    }
+  }
   validateText(input.name, 'name', errors, 128)
   validateText(input.type, 'type', errors, 64)
   if (input.parentUnitId !== undefined) validateId(input.parentUnitId, 'parentUnitId', errors)
@@ -381,6 +392,8 @@ export function isOrganizationUnitInput(input: unknown): input is OrganizationUn
     typeof input.name === 'string' &&
     typeof input.type === 'string' &&
     (input.parentUnitId === undefined || typeof input.parentUnitId === 'string') &&
+    (input.assignedProductIds === undefined ||
+      (Array.isArray(input.assignedProductIds) && input.assignedProductIds.every((id) => typeof id === 'string'))) &&
     (input.active === undefined || typeof input.active === 'boolean')
 }
 
