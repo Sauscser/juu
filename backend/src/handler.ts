@@ -71,12 +71,13 @@ import {
   createBillingInvoice,
   createInvoicePdf,
   currentBillingMonth,
+  inclusiveCalendarDays,
   invoicePaymentStatus,
+  readBillingUsage,
   toBillingRates,
   validateManualPayment,
   validateBillingRates,
   type BillingRates,
-  type BillingUsage,
 } from './domain/billing'
 import {
   getUnitSubtreeIds,
@@ -119,6 +120,22 @@ type OfficerAttribution = {
 }
 
 export async function handler(event: APIGatewayProxyEventV2): Promise<APIGatewayProxyResultV2> {
+  try {
+    return await handleRequest(event)
+  } catch (error) {
+    console.error('Juu API request failed', {
+      requestId: event.requestContext?.requestId,
+      method: event.requestContext?.http?.method,
+      path: event.rawPath,
+      errorName: error instanceof Error ? error.name : typeof error,
+      errorMessage: error instanceof Error ? error.message : String(error),
+      errorStack: error instanceof Error ? error.stack : undefined,
+    })
+    return json(500, { error: 'Internal Server Error', requestId: event.requestContext?.requestId })
+  }
+}
+
+async function handleRequest(event: APIGatewayProxyEventV2): Promise<APIGatewayProxyResultV2> {
   const method = event.requestContext.http.method
   const path = event.rawPath
 
@@ -226,11 +243,12 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
       return putContract(companyId, event.body, event.requestContext.requestId)
     }
     if (path === '/v1/admin/performance/combined' && method === 'POST') {
-      return runBillablePresentation(companyId, () => getCombinedPerformance(companyId, event.body))
+      return runBillablePresentation(companyId, event, () => getCombinedPerformance(companyId, event.body))
     }
     if (path === '/v1/admin/performance' && (method === 'GET' || method === 'POST')) {
       return runBillablePresentation(
         companyId,
+        event,
         async () => {
           const request = readPerformanceRequest(event)
           if (!request.ok) return request.response
@@ -290,11 +308,12 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
       if (method !== 'POST') return json(405, { error: 'Method not allowed' })
       return runBillablePresentation(
         scope.companyId,
+        event,
         () => getCombinedPerformance(scope.companyId, event.body, scope.orgUnitId),
       )
     }
     if (method !== 'GET' && method !== 'POST') return json(405, { error: 'Method not allowed' })
-    return runBillablePresentation(scope.companyId, async () => {
+    return runBillablePresentation(scope.companyId, event, async () => {
       const request = readPerformanceRequest(event)
       if (!request.ok) return request.response
       return await getPerformance(
@@ -1425,6 +1444,7 @@ function validClosedBillingMonth(month: string): boolean {
 
 async function runBillablePresentation(
   companyId: string,
+  event: APIGatewayProxyEventV2,
   createResponse: () => Promise<APIGatewayProxyResultV2>,
 ): Promise<APIGatewayProxyResultV2> {
   const month = currentBillingMonth()
@@ -1441,6 +1461,7 @@ async function runBillablePresentation(
   const response = await createResponse()
   if (typeof response === 'string') throw new Error('Performance endpoint returned an invalid response')
   if (response.statusCode !== 200) return response
+  const presentationDays = requestedPresentationDays(event)
   await database.send(new UpdateCommand({
     TableName: tableName,
     Key: { pk: `COMPANY#${companyId}`, sk: `BILLING#${month}` },
@@ -1449,14 +1470,14 @@ async function runBillablePresentation(
       '#ingestionRate = if_not_exists(#ingestionRate, :ingestionRate),',
       '#presentationRate = if_not_exists(#presentationRate, :presentationRate),',
       '#updatedAt = :updatedAt',
-      'ADD #presentationCalls :one',
+      'ADD #presentationDays :presentationDays',
     ].join(' '),
     ConditionExpression: '(attribute_not_exists(#ingestionRate) OR #ingestionRate = :ingestionRate) AND (attribute_not_exists(#presentationRate) OR #presentationRate = :presentationRate)',
     ExpressionAttributeNames: {
       '#ingestionCalls': 'ingestionCalls',
       '#ingestionRate': 'ingestionKesPer1000Cents',
       '#presentationRate': 'presentationKesPer1000Cents',
-      '#presentationCalls': 'presentationCalls',
+      '#presentationDays': 'presentationDays',
       '#updatedAt': 'updatedAt',
     },
     ExpressionAttributeValues: {
@@ -1464,10 +1485,30 @@ async function runBillablePresentation(
       ':ingestionRate': rates.ingestionKesPer1000Cents,
       ':presentationRate': rates.presentationKesPer1000Cents,
       ':updatedAt': new Date().toISOString(),
-      ':one': 1,
+      ':presentationDays': presentationDays,
     },
   }))
   return response
+}
+
+function requestedPresentationDays(event: APIGatewayProxyEventV2): number {
+  let from: unknown
+  let to: unknown
+  if (event.requestContext.http.method === 'GET') {
+    from = queryParameter(event, 'from')
+    to = queryParameter(event, 'to')
+  } else {
+    const parsed = parseBody(event.body, 1024 * 1024)
+    if (!parsed.ok || !isRecord(parsed.value)) {
+      throw new Error('Successful performance request did not contain a valid date range')
+    }
+    from = parsed.value.from
+    to = parsed.value.to
+  }
+  if (typeof from !== 'string' || typeof to !== 'string') {
+    throw new Error('Successful performance request did not contain a valid date range')
+  }
+  return inclusiveCalendarDays(from, to)
 }
 
 async function findOverdueInvoice(
@@ -1552,24 +1593,6 @@ function effectiveBillingRates(record: Record<string, unknown>, month: string): 
   }
 }
 
-function readBillingUsage(item: Record<string, unknown>): BillingUsage {
-  const month = typeof item.sk === 'string' ? item.sk.slice('BILLING#'.length) : ''
-  if (!/^BILLING#\d{4}-(0[1-9]|1[0-2])$/.test(String(item.sk)) ||
-    !isNonNegativeInteger(item.ingestionCalls) ||
-    !isNonNegativeInteger(item.presentationCalls) ||
-    !isPositiveInteger(item.ingestionKesPer1000Cents) ||
-    !isPositiveInteger(item.presentationKesPer1000Cents)) {
-    throw new Error('Stored company billing usage is malformed')
-  }
-  return {
-    month,
-    ingestionCalls: item.ingestionCalls,
-    presentationCalls: item.presentationCalls,
-    ingestionKesPer1000Cents: item.ingestionKesPer1000Cents,
-    presentationKesPer1000Cents: item.presentationKesPer1000Cents,
-  }
-}
-
 function invoiceIssueDate(month: string): string {
   const [year, monthNumber] = month.split('-').map(Number)
   const nextMonth = new Date(Date.UTC(year, monthNumber - 1, 1, -3))
@@ -1583,10 +1606,6 @@ function nextBillingMonth(month: string): string {
 
 function isPositiveInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
-}
-
-function isNonNegativeInteger(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
 async function listCompanies(cursor: string | undefined): Promise<APIGatewayProxyResultV2> {
@@ -3601,12 +3620,14 @@ async function ingestEvent(event: APIGatewayProxyEventV2): Promise<APIGatewayPro
             UpdateExpression: [
               'SET #ingestionRate = if_not_exists(#ingestionRate, :ingestionRate),',
               '#presentationRate = if_not_exists(#presentationRate, :presentationRate),',
+              '#presentationCalls = if_not_exists(#presentationCalls, :zero),',
               '#updatedAt = :updatedAt',
               'ADD #ingestionCalls :one',
             ].join(' '),
             ConditionExpression: '(attribute_not_exists(#ingestionRate) OR #ingestionRate = :ingestionRate) AND (attribute_not_exists(#presentationRate) OR #presentationRate = :presentationRate)',
             ExpressionAttributeNames: {
               '#ingestionCalls': 'ingestionCalls',
+              '#presentationCalls': 'presentationCalls',
               '#ingestionRate': 'ingestionKesPer1000Cents',
               '#presentationRate': 'presentationKesPer1000Cents',
               '#updatedAt': 'updatedAt',
@@ -3615,6 +3636,7 @@ async function ingestEvent(event: APIGatewayProxyEventV2): Promise<APIGatewayPro
               ':ingestionRate': billingRates.ingestionKesPer1000Cents,
               ':presentationRate': billingRates.presentationKesPer1000Cents,
               ':updatedAt': billingTimestamp,
+              ':zero': 0,
               ':one': 1,
             },
           },

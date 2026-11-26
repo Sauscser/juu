@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
+import { chartLinePath, chartPeriodKeys, groupAlignedChartPeriods, groupChartPeriods, type ChartPeriodGroup, type ChartRange } from './chartPresentation'
 import { periodOffset } from './performanceComparison'
 
 export type PerformanceReport = {
   metric: { name: string; unit: string; direction?: 'higher' | 'lower'; aggregation?: string }
-  range?: { from: string; to: string; bucket: 'day' | 'week' | 'month' | 'quarter' | 'year' }
+  range?: ChartRange
   summary: { value: number | null; matchedEvents: number; calculatedEvents: number; excludedEvents: number }
   distribution?: {
     observationCount: number
@@ -38,9 +39,20 @@ export type HistoricalComparison = {
   difference?: number
   percentChange?: number
   periods: Array<{ period: string; value: number; events: number }>
-  range?: { from: string; bucket: 'day' | 'week' | 'month' | 'quarter' | 'year' }
+  range?: { from: string; to: string; bucket: 'day' | 'week' | 'month' | 'quarter' | 'year' }
 }
 export type PerformanceVisualization = 'auto' | 'cards' | 'line' | 'bars' | 'distribution'
+export type ExactPeriodValue = {
+  value: number | null
+  matchedEvents: number
+  calculatedEvents: number
+  excludedEvents: number
+}
+export type ExactPeriodFetcher = (
+  from: string,
+  to: string,
+  series: 'current' | 'comparison',
+) => Promise<ExactPeriodValue>
 
 const chartColors = ['#547b61', '#c1815c', '#647f9a', '#9a7aab', '#c4a24e', '#4d9993', '#b16e78', '#718b43', '#7883a9', '#b78a57']
 const trendPlot = { left: 102, right: 970, top: 40, bottom: 452 }
@@ -57,6 +69,7 @@ export function PerformanceCharts({
   targetValue,
   targetLabel,
   targetUnavailableReason,
+  onPeriodSelect,
 }: {
   report: PerformanceReport
   products: Product[]
@@ -68,6 +81,7 @@ export function PerformanceCharts({
   targetValue?: number
   targetLabel?: string
   targetUnavailableReason?: string
+  onPeriodSelect: ExactPeriodFetcher
 }) {
   const actual = report.summary.value
   const periodCount = report.range ? countPeriods(report.range.from, report.range.to, report.range.bucket) : 1
@@ -136,8 +150,8 @@ export function PerformanceCharts({
         : visualization !== 'cards' && <>
         <div className="performance-chart-grid">
           {showLine
-            ? <TrendChart report={report} targetValue={targetValue} comparison={comparison} />
-            : showBars ? <PeriodBars report={report} comparison={comparison} /> : null}
+            ? <TrendChart report={report} targetValue={targetValue} comparison={comparison} onPeriodSelect={onPeriodSelect} />
+            : showBars ? <PeriodBars report={report} comparison={comparison} onPeriodSelect={onPeriodSelect} /> : null}
           {teams ? <TeamBreakdown teams={teams} unit={report.metric.unit} /> : <ProductBreakdown report={report} products={products} />}
         </div>
       </>}
@@ -244,32 +258,53 @@ function DistributionChart({ report, gaussianOverlay, onGaussianOverlayChange }:
   )
 }
 
-function PeriodBars({ report, comparison }: { report: PerformanceReport; comparison?: HistoricalComparison }) {
+function PeriodBars({ report, comparison, onPeriodSelect }: {
+  report: PerformanceReport
+  comparison?: HistoricalComparison
+  onPeriodSelect: ExactPeriodFetcher
+}) {
   const alignedComparison = comparison ? alignComparisonPeriods(report, comparison) : []
   const canComparePeriods = alignedComparison.some(Boolean)
-  const currentPeriods = report.timeSeries.slice(canComparePeriods ? -10 : -20)
-  const firstCurrentIndex = report.timeSeries.length - currentPeriods.length
-  const rows = currentPeriods.flatMap((period, index) => {
-    const comparisonPoint = alignedComparison[firstCurrentIndex + index]
+  const range = chartRangeForReport(report)
+  const currentGroups = groupChartPeriods(report.timeSeries, range, report.metric.aggregation)
+  const comparisonGroups = comparison?.range
+    ? groupAlignedChartPeriods(alignedComparison, comparison.range, report.metric.aggregation)
+    : []
+  const selection = useExactPeriodSelection(onPeriodSelect)
+  useEffect(() => selection.reset(), [report])
+  const isGrouped = chartPeriodKeys(range).length > currentGroups.length
+  const rows = currentGroups.flatMap((period, index) => {
+    const comparisonPoint = comparisonGroups[index]
     return [
-      { id: `current-${period.period}-${index}`, name: canComparePeriods ? `${period.period} · current` : period.period, value: period.value },
-      ...(comparisonPoint ? [{
+      ...(period.value === null ? [] : [{
+        id: `current-${period.period}-${index}`,
+        name: canComparePeriods ? `${formatGroupLabel(period)} · current` : formatGroupLabel(period),
+        value: period.value,
+        period,
+        series: 'current' as const,
+      }]),
+      ...(comparisonPoint && comparisonPoint.value !== null ? [{
         id: `comparison-${comparisonPoint.period}-${index}`,
-        name: `${comparisonPoint.period} · comparison`,
+        name: `${formatGroupLabel(comparisonPoint)} · comparison`,
         value: comparisonPoint.value,
         comparison: true,
+        period: comparisonPoint,
+        series: 'comparison' as const,
       }] : []),
     ]
   })
   return (
     <section className="surface performance-chart-card">
       <div className="performance-chart-heading"><div><h3>Results by period</h3><p>{canComparePeriods
-        ? `Latest ${currentPeriods.length} periods · paired by interval with ${comparison?.label}`
-        : report.timeSeries.length > 20 ? 'Latest 20 reporting periods' : 'Actual results by reporting period'} · {report.metric.unit}</p></div></div>
+        ? `${currentGroups.length} periods · paired by interval with ${comparison?.label}`
+        : isGrouped ? `Grouped into ${currentGroups.length} periods` : 'Actual results by reporting period'} · ${report.metric.unit}. Select a bar for the exact value.</p></div></div>
       <BarList
         rows={rows}
         emptyMessage="No calculated results to chart for this selection."
+        onSelect={(row) => { void selection.select(row.period, row.series) }}
+        loadingId={selection.loadingId}
       />
+      <ExactPeriodValuePanel selection={selection.value} unit={report.metric.unit} />
       {canComparePeriods && <div className="performance-chart-legend"><span><i className="chart-legend-actual" /> Current period</span><span><i className="chart-legend-comparison" /> Comparison period</span></div>}
       {comparison && !canComparePeriods && <p className="form-hint">Period bars show the current range; the comparison is summarized above because its reporting periods do not align.</p>}
     </section>
@@ -297,19 +332,108 @@ function countPeriods(
   return from <= to ? index(end) - index(start) + 1 : 0
 }
 
-function TrendChart({ report, targetValue, comparison }: {
+function chartRangeForReport(report: PerformanceReport): ChartRange {
+  if (report.range) return report.range
+  const firstPeriod = report.timeSeries[0]?.period ?? ''
+  const lastPeriod = report.timeSeries[report.timeSeries.length - 1]?.period ?? firstPeriod
+  const bucket = /^\d{4}$/.test(firstPeriod)
+    ? 'year'
+    : /^\d{4}-Q[1-4]$/.test(firstPeriod)
+      ? 'quarter'
+      : /^\d{4}-\d{2}$/.test(firstPeriod)
+        ? 'month'
+        : 'day'
+  return {
+    from: firstPeriod,
+    to: lastPeriod,
+    bucket,
+  }
+}
+
+type PeriodSelection = {
+  key: string
+  label: string
+  series: 'current' | 'comparison'
+  status: 'loading' | 'loaded' | 'error'
+  value?: ExactPeriodValue
+  error?: string
+}
+
+function useExactPeriodSelection(fetcher: ExactPeriodFetcher) {
+  const requestId = useRef(0)
+  const [value, setValue] = useState<PeriodSelection>()
+  async function select(period: ChartPeriodGroup, series: 'current' | 'comparison') {
+    const request = ++requestId.current
+    const key = `${series}:${period.from}:${period.to}`
+    setValue({ key, label: formatGroupLabel(period), series, status: 'loading' })
+    try {
+      const result = await fetcher(period.from, period.to, series)
+      if (request === requestId.current) setValue({ key, label: formatGroupLabel(period), series, status: 'loaded', value: result })
+    } catch (reason) {
+      if (request === requestId.current) {
+        setValue({
+          key,
+          label: formatGroupLabel(period),
+          series,
+          status: 'error',
+          error: reason instanceof Error ? reason.message : 'Could not load the exact value for this period.',
+        })
+      }
+    }
+  }
+  return {
+    value,
+    loadingId: value?.status === 'loading' ? value.key : undefined,
+    select,
+    reset: () => {
+      requestId.current += 1
+      setValue(undefined)
+    },
+  }
+}
+
+function ExactPeriodValuePanel({ selection, unit }: { selection?: PeriodSelection; unit: string }) {
+  if (!selection) return null
+  const label = `${selection.label} · ${selection.series === 'current' ? 'current' : 'comparison'}`
+  return (
+    <div className="performance-period-detail" aria-live="polite">
+      <span>{label}</span>
+      {selection.status === 'loading'
+        ? <p role="status"><i className="spinner" /> Loading exact value…</p>
+        : selection.status === 'error'
+          ? <p role="alert">{selection.error}</p>
+          : <p role="status">
+            Exact value: <strong>{formatValue(selection.value?.value)} {unit}</strong>
+            {' · '}{selection.value?.calculatedEvents.toLocaleString()} calculated
+            {' · '}{selection.value?.matchedEvents.toLocaleString()} matched
+            {selection.value?.excludedEvents ? ` · ${selection.value.excludedEvents.toLocaleString()} excluded` : ''}
+          </p>}
+    </div>
+  )
+}
+
+function TrendChart({ report, targetValue, comparison, onPeriodSelect }: {
   report: PerformanceReport
   targetValue?: number
   comparison?: HistoricalComparison
+  onPeriodSelect: ExactPeriodFetcher
 }) {
   const [expanded, setExpanded] = useState(false)
   const expandButtonRef = useRef<HTMLButtonElement>(null)
   const closeButtonRef = useRef<HTMLButtonElement>(null)
+  const range = chartRangeForReport(report)
+  const periods = groupChartPeriods(report.timeSeries, range, report.metric.aggregation)
+  const isGrouped = chartPeriodKeys(range).length > periods.length
   const alignedComparison = comparison ? alignComparisonPeriods(report, comparison) : []
-  const canComparePeriods = alignedComparison.some(Boolean)
+  const comparisonPeriods = comparison?.range
+    ? groupAlignedChartPeriods(alignedComparison, comparison.range, report.metric.aggregation)
+    : []
+  const canComparePeriods = comparisonPeriods.some(Boolean)
+  const selection = useExactPeriodSelection(onPeriodSelect)
+  useEffect(() => selection.reset(), [report])
   const values = [
-    ...report.timeSeries.map((item) => item.value),
-    ...alignedComparison.flatMap((item) => item ? [item.value] : []),
+    ...periods.flatMap((item) => item.value === null ? [] : [item.value]),
+    ...comparisonPeriods.flatMap((item) => item && item.value !== null ? [item.value] : []),
   ]
   const min = Math.min(...values, ...(targetValue === undefined ? [] : [targetValue]))
   const max = Math.max(...values, ...(targetValue === undefined ? [] : [targetValue]))
@@ -317,16 +441,13 @@ function TrendChart({ report, targetValue, comparison }: {
   const lowerBound = min - span * 0.1
   const chartSpan = span * 1.2
   const y = (value: number) => trendPlot.bottom - ((value - lowerBound) / chartSpan) * (trendPlot.bottom - trendPlot.top)
-  const x = (index: number) => report.timeSeries.length < 2
+  const x = (index: number) => periods.length < 2
     ? trendPlot.left
-    : trendPlot.left + index * ((trendPlot.right - trendPlot.left) / (report.timeSeries.length - 1))
-  const xTicks = chartTickIndexes(report.timeSeries.length, expanded ? 12 : 7)
-  const line = report.timeSeries.map((point, index) =>
-    `${index ? 'L' : 'M'}${x(index).toFixed(1)} ${y(point.value).toFixed(1)}`).join(' ')
+    : trendPlot.left + index * ((trendPlot.right - trendPlot.left) / (periods.length - 1))
+  const xTicks = periods.map((_, index) => index)
+  const line = chartLinePath(periods, x, y)
   const comparisonLine = canComparePeriods
-    ? alignedComparison.map((point, index) => point
-      ? `${index && alignedComparison[index - 1] ? 'L' : 'M'}${x(index).toFixed(1)} ${y(point.value).toFixed(1)}`
-      : '').join(' ')
+    ? chartLinePath(comparisonPeriods.map((point) => ({ value: point?.value ?? null })), x, y)
     : undefined
 
   useEffect(() => {
@@ -348,7 +469,7 @@ function TrendChart({ report, targetValue, comparison }: {
   function renderTrendSvg(isExpanded: boolean) {
     const yTickCount = isExpanded ? 10 : 6
     return (
-      <svg className="performance-trend-chart" viewBox="0 0 1000 590" role="img" aria-label={`${report.metric.name} trend chart`}>
+      <svg className="performance-trend-chart" viewBox="0 0 1000 590" role="group" aria-label={`${report.metric.name} trend chart`}>
         {Array.from({ length: yTickCount + 1 }, (_, tick) => {
           const value = lowerBound + chartSpan * tick / yTickCount
           const tickY = y(value)
@@ -359,12 +480,55 @@ function TrendChart({ report, targetValue, comparison }: {
         })}
         {xTicks.map((index, tick) => {
           const tickX = x(index)
+          const point = periods[index]
+          const label = formatGroupAxisLabel(point)
+          const isLoading = selection.loadingId === `current:${point.from}:${point.to}`
+          const labelY = trendPlot.bottom + 27
+          const rotateLabel = periods.length > 12
+          const hitWidth = Math.min(42, Math.max(
+            28,
+            (trendPlot.right - trendPlot.left) / Math.max(periods.length - 1, 1),
+          ))
           return <g key={index}>
             <line x1={tickX} x2={tickX} y1={trendPlot.top} y2={trendPlot.bottom} className={tick % 2 === 0 ? 'chart-gridline' : 'chart-gridline minor'} />
-            <text x={tickX} y={trendPlot.bottom + 26} textAnchor={tick === 0 ? 'start' : tick === xTicks.length - 1 ? 'end' : 'middle'} className="chart-axis-label">
-              <title>{report.timeSeries[index].period}</title>
-              {formatPeriodAxisLabel(report.timeSeries[index].period)}
-            </text>
+            {point.value !== null
+              ? <g
+                className="chart-axis-period-control"
+                role="button"
+                tabIndex={0}
+                aria-label={`Load exact value for ${formatGroupLabel(point)}`}
+                aria-busy={isLoading}
+                onClick={() => { void selection.select(point, 'current') }}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault()
+                    void selection.select(point, 'current')
+                  }
+                }}
+              >
+                <rect
+                  x={tickX - hitWidth / 2}
+                  y={trendPlot.bottom + 5}
+                  width={hitWidth}
+                  height="62"
+                  className="chart-axis-period-hitarea"
+                />
+                <g transform={rotateLabel ? `rotate(-45 ${tickX} ${labelY})` : undefined}>
+                  {isLoading
+                    ? <circle cx={tickX} cy={labelY - 5} r="6" className="chart-date-loading-indicator" />
+                    : <text
+                      x={tickX}
+                      y={labelY}
+                      textAnchor={rotateLabel ? 'end' : tick === 0 ? 'start' : tick === xTicks.length - 1 ? 'end' : 'middle'}
+                      className="chart-axis-label chart-axis-period-label"
+                    >{label}</text>}
+                </g>
+                <title>{`Load exact value for ${formatGroupLabel(point)}`}</title>
+              </g>
+              : <text x={tickX} y={labelY} textAnchor="middle" className="chart-axis-label chart-axis-period-label">
+                <title>{formatGroupLabel(point)}</title>
+                {label}
+              </text>}
           </g>
         })}
         <line x1={trendPlot.left} x2={trendPlot.right} y1={trendPlot.bottom} y2={trendPlot.bottom} className="chart-axis-line" />
@@ -372,14 +536,15 @@ function TrendChart({ report, targetValue, comparison }: {
         {targetValue !== undefined && <><line x1={trendPlot.left} x2={trendPlot.right} y1={y(targetValue)} y2={y(targetValue)} className="chart-target-line" /><text x={trendPlot.right - 4} y={y(targetValue) - 8} textAnchor="end" className="chart-target-label">Target {formatValue(targetValue)}</text></>}
         {canComparePeriods && <path d={comparisonLine} className="chart-comparison-line" />}
         <path d={line} className="chart-actual-line" />
-        {report.timeSeries.map((point, index) => (
-          <g key={point.period}>
-            {canComparePeriods && alignedComparison[index] && <circle cx={x(index)} cy={y(alignedComparison[index].value)} r={isExpanded ? 5 : 3} className="chart-comparison-point">
-              <title>{`${alignedComparison[index].period}: ${formatValue(alignedComparison[index].value)} ${report.metric.unit} (${alignedComparison[index].events} events)`}</title>
-            </circle>}
-            <circle cx={x(index)} cy={y(point.value)} r={isExpanded ? 6 : 4} className="chart-actual-point">
-              <title>{`${point.period}: ${formatValue(point.value)} ${report.metric.unit} (${point.events} events)`}</title>
-            </circle>
+        {periods.map((point, index) => (
+          <g key={`${point.period}-${index}`}>
+            {canComparePeriods && comparisonPeriods[index] && comparisonPeriods[index].value !== null &&
+              <circle cx={x(index)} cy={y(comparisonPeriods[index]!.value)} r={isExpanded ? 5 : 3} className="chart-comparison-point">
+                <title>{`${formatGroupLabel(comparisonPeriods[index]!)}: ${formatValue(comparisonPeriods[index]!.value)} ${report.metric.unit} (${comparisonPeriods[index]!.events} events)`}</title>
+              </circle>}
+            {point.value !== null && <circle cx={x(index)} cy={y(point.value)} r={isExpanded ? 6 : 4} className="chart-actual-point">
+                <title>{`${formatGroupLabel(point)}: ${formatValue(point.value)} ${report.metric.unit} (${point.events} events)`}</title>
+              </circle>}
           </g>
         ))}
         <text x={(trendPlot.left + trendPlot.right) / 2} y="558" textAnchor="middle" className="chart-axis-title">Reporting period ({report.range?.bucket ?? 'period'})</text>
@@ -392,12 +557,15 @@ function TrendChart({ report, targetValue, comparison }: {
     <section className="surface performance-chart-card">
       <div className="performance-chart-heading"><div><h3>Performance trend</h3><p>{canComparePeriods
         ? `Actual and comparison aligned by reporting interval · ${comparison?.label}`
-        : comparison ? 'Current results; comparison is summarized above because its reporting periods do not align.' : 'Actual results over the selected reporting periods'}</p></div>
+        : comparison ? 'Current results; comparison is summarized above because its reporting periods do not align.' : 'Actual results over the selected reporting periods'}{isGrouped
+          ? ` · Grouped into ${periods.length} points`
+          : ''} · Select a date label for the exact value.</p></div>
         {report.timeSeries.length > 0 && <button ref={expandButtonRef} type="button" className="secondary-button performance-chart-expand" onClick={() => setExpanded(true)}>Expand chart</button>}
       </div>
       {!report.timeSeries.length
         ? <p className="form-hint">No calculated results to chart for this selection.</p>
         : renderTrendSvg(false)}
+      <ExactPeriodValuePanel selection={selection.value} unit={report.metric.unit} />
       {canComparePeriods && <div className="performance-chart-legend"><span><i className="chart-legend-actual" /> Current period</span><span><i className="chart-legend-comparison" /> Comparison period</span></div>}
       {expanded && <div className="performance-chart-backdrop" onMouseDown={(event) => {
         if (event.target === event.currentTarget) setExpanded(false)
@@ -408,6 +576,7 @@ function TrendChart({ report, targetValue, comparison }: {
             <button ref={closeButtonRef} type="button" className="secondary-button" onClick={() => setExpanded(false)}>Close chart</button>
           </div>
           {renderTrendSvg(true)}
+          <ExactPeriodValuePanel selection={selection.value} unit={report.metric.unit} />
           {canComparePeriods && <div className="performance-chart-legend"><span><i className="chart-legend-actual" /> Current period</span><span><i className="chart-legend-comparison" /> Comparison period</span></div>}
         </section>
       </div>}
@@ -415,17 +584,15 @@ function TrendChart({ report, targetValue, comparison }: {
   )
 }
 
-function chartTickIndexes(length: number, maximumTicks: number): number[] {
-  if (length <= 1) return length ? [0] : []
-  const tickCount = Math.min(length, maximumTicks)
-  return Array.from({ length: tickCount }, (_, index) =>
-    Math.round(index * (length - 1) / (tickCount - 1)))
-}
-
 function formatPeriodAxisLabel(period: string): string {
   if (/^\d{4}-\d{2}-\d{2}$/.test(period)) return period.slice(5).replace('-', '/')
   if (/^\d{4}-\d{2}$/.test(period)) return period.slice(2).replace('-', '/')
   return period
+}
+
+function formatGroupAxisLabel(period: ChartPeriodGroup): string {
+  const startPeriod = period.period.split('–')[0]
+  return formatPeriodAxisLabel(startPeriod)
 }
 
 function alignComparisonPeriods(
@@ -440,22 +607,51 @@ function alignComparisonPeriods(
     periodOffset(point.period, comparisonRange.from, bucket),
     point,
   ]))
-  return report.timeSeries.map((point) =>
-    comparisonByOffset.get(periodOffset(point.period, reportRange.from, bucket)))
+  return chartPeriodKeys(reportRange).map((period) =>
+    comparisonByOffset.get(periodOffset(period, reportRange.from, bucket)))
 }
 
-function BarList({ rows, emptyMessage }: { rows: Array<{ id: string; name: string; value: number; comparison?: boolean }>; emptyMessage: string }) {
+function BarList({ rows, emptyMessage, onSelect, loadingId }: {
+  rows: Array<{
+    id: string
+    name: string
+    value: number
+    comparison?: boolean
+    period?: ChartPeriodGroup
+    series?: 'current' | 'comparison'
+  }>
+  emptyMessage: string
+  onSelect?: (row: { id: string; name: string; value: number; comparison?: boolean; period: ChartPeriodGroup; series: 'current' | 'comparison' }) => void
+  loadingId?: string
+}) {
   const maximum = Math.max(1, ...rows.map((row) => Math.abs(row.value)))
   if (!rows.length) return <p className="form-hint">{emptyMessage}</p>
   return (
-    <div className="performance-bar-list">{rows.map((row) => (
-      <div className="performance-bar-row" key={row.id}>
+    <div className="performance-bar-list">{rows.map((row) => {
+      const period = row.period
+      const series = row.series
+      const contents = <>
         <span title={row.name}>{row.name}</span>
         <div className="performance-bar-track"><i className={`${row.value < 0 ? 'negative' : ''}${row.comparison ? ' comparison' : ''}`} style={{ width: `${Math.abs(row.value) / maximum * 100}%` }} /></div>
-        <strong>{formatValue(row.value)}</strong>
-      </div>
-    ))}</div>
+        <strong>{formatValue(row.value)}{loadingId === `${row.series}:${row.period?.from}:${row.period?.to}` && <i className="spinner" />}</strong>
+      </>
+      return onSelect && period && series
+        ? <button
+          type="button"
+          className="performance-bar-row performance-bar-row-button"
+          key={row.id}
+          aria-label={`Load exact value for ${row.name}`}
+          onClick={() => onSelect({ ...row, period, series })}
+        >{contents}</button>
+        : <div className="performance-bar-row" key={row.id}>{contents}</div>
+    })}</div>
   )
+}
+
+function formatGroupLabel(period: Pick<ChartPeriodGroup, 'period'>): string {
+  return period.period.includes('–')
+    ? period.period.split('–').map(formatPeriodAxisLabel).join('–')
+    : formatPeriodAxisLabel(period.period)
 }
 
 function TeamBreakdown({ teams, unit }: { teams: TeamBreakdownData; unit: string }) {

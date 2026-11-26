@@ -1,7 +1,9 @@
-import { Fragment, useEffect, useState, type FormEvent } from 'react'
+import { Fragment, useEffect, useRef, useState, type FormEvent } from 'react'
 import { apiRequest } from './api'
 import { applyCombinedOperation, combineReportGroups, type CombinedOperator, type CombinedResult } from './combinedAnalysis'
+import { chartLinePath, chartPeriodKeys, groupChartPeriods, type ChartPeriodGroup, type ChartRange } from './chartPresentation'
 import type { GeoBoundaryGeometry, GeoBoundarySelection } from './GeoBoundaryPicker'
+import { createCombinedPerformancePdf, downloadPdf, sharePdf } from './performancePdf'
 
 type Metric = {
   id: string
@@ -98,6 +100,13 @@ export function CombinedProductAnalysis({
   const [result, setResult] = useState<CombinedResult>()
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+  const [analysisPresentation, setAnalysisPresentation] = useState<{ range: ChartRange; operator: Operator }>()
+  const lastAnalysisRequest = useRef<{
+    body: Record<string, unknown>
+    leftCount: number
+    reportCount: number
+    operator: Operator
+  }>()
   const selectedOrganizationUnit = organizationUnits?.find((unit) => unit.id === orgUnitId)
   const targetGeographyMatches = !locationGeometry ||
     Boolean(selectedOrganizationUnit?.jurisdiction?.boundaryId === geographySelection?.boundaryId)
@@ -154,6 +163,8 @@ export function CombinedProductAnalysis({
     setLoading(true)
     setError('')
     setResult(undefined)
+    setAnalysisPresentation(undefined)
+    lastAnalysisRequest.current = undefined
     try {
       const allParts = [...left, ...right]
       if (allParts.some((part) => !part.metricId || !part.productId)) {
@@ -171,18 +182,19 @@ export function CombinedProductAnalysis({
       if ((operator === 'add' || operator === 'subtract') && [...leftUnits][0] !== [...rightUnits][0]) {
         throw new Error('Addition and subtraction require all selected metrics to use the same unit.')
       }
+      const requestBody = {
+        from,
+        to,
+        bucket,
+        operator,
+        left: left.map(({ metricId, productId }) => ({ metricId, productId })),
+        right: right.map(({ metricId, productId }) => ({ metricId, productId })),
+        ...(orgUnitId ? { orgUnitId } : {}),
+        ...(locationGeometry ? { locationGeometry } : {}),
+      }
       const response = await apiRequest<{ reports: Report[] }>(apiUrl, endpoint, {
         method: 'POST',
-        body: {
-          from,
-          to,
-          bucket,
-          operator,
-          left: left.map(({ metricId, productId }) => ({ metricId, productId })),
-          right: right.map(({ metricId, productId }) => ({ metricId, productId })),
-          ...(orgUnitId ? { orgUnitId } : {}),
-          ...(locationGeometry ? { locationGeometry } : {}),
-        },
+        body: requestBody,
       })
       const reports = response.reports
       if (reports.length !== allParts.length) {
@@ -197,11 +209,31 @@ export function CombinedProductAnalysis({
         operator,
       )
       setResult(combined)
+      lastAnalysisRequest.current = { body: requestBody, leftCount: left.length, reportCount: allParts.length, operator }
+      setAnalysisPresentation({ range: { from, to, bucket }, operator })
     } catch (reason) {
       setError(errorMessage(reason))
     } finally {
       setLoading(false)
     }
+
+  }
+
+  async function loadExactPeriod(from: string, to: string) {
+    const savedRequest = lastAnalysisRequest.current
+    if (!savedRequest) throw new Error('No matching combined report is available for this period.')
+    const response = await apiRequest<{ reports: Report[] }>(apiUrl, endpoint, {
+      method: 'POST',
+      body: { ...savedRequest.body, from, to },
+    })
+    if (response.reports.length !== savedRequest.reportCount) {
+      throw new Error('The exact combined report returned an incomplete set of metric results.')
+    }
+    return combineReportGroups(
+      response.reports.slice(0, savedRequest.leftCount),
+      response.reports.slice(savedRequest.leftCount),
+      savedRequest.operator,
+    )
   }
 
   function selectedTargetTotal(parts: Part[]): number | undefined {
@@ -226,6 +258,54 @@ export function CombinedProductAnalysis({
   const targetVariance = result?.value !== null && result?.value !== undefined && combinedTarget !== undefined
     ? result.value - combinedTarget
     : undefined
+
+  async function exportCombinedReport(share: boolean) {
+    if (!result) return
+    try {
+      const metricLabel = (part: Part) => {
+        const metric = eventMetrics.find((item) => item.id === part.metricId)
+        const product = activeProducts.find((item) => item.id === part.productId)
+        return `${metric?.name ?? 'Metric'} · ${product?.name ?? 'Product'}`
+      }
+      const filename = `juu-combined-performance-${from}-to-${to}.pdf`
+      const blob = createCombinedPerformancePdf({
+        scope: selectedOrganizationUnit?.name ?? fixedOrgUnitName ?? 'All teams',
+        geography: geographySelection?.boundaryName ?? 'All locations',
+        from,
+        to,
+        bucket,
+        operator: operator === 'add' ? 'plus' : operator === 'subtract' ? 'minus'
+          : operator === 'multiply' ? 'times' : 'divided by',
+        showChart: operator !== 'multiply' && operator !== 'divide' &&
+          leftUnits.size === 1 && rightUnits.size === 1 && [...leftUnits][0] === [...rightUnits][0],
+        ...((operator === 'multiply' || operator === 'divide' ||
+          leftUnits.size !== 1 || rightUnits.size !== 1 || [...leftUnits][0] !== [...rightUnits][0])
+          ? { chartUnavailableReason: 'A shared-scale comparison chart is hidden because the selected operation combines values that are not directly comparable on one scale. The period table keeps the original values and units.' }
+          : {}),
+        result: result.value,
+        resultUnit: result.unit,
+        left: {
+          value: result.left.value,
+          unit: result.left.unit,
+          items: left.map(metricLabel),
+        },
+        right: {
+          value: result.right.value,
+          unit: result.right.unit,
+          items: right.map(metricLabel),
+        },
+        ...(combinedTarget !== undefined
+          ? { target: { value: combinedTarget, ...(targetVariance !== undefined ? { variance: targetVariance } : {}) } }
+          : {}),
+        periods: result.timeSeries,
+      })
+      if (share) await sharePdf(blob, filename)
+      else downloadPdf(blob, filename)
+      setError('')
+    } catch (reason) {
+      setError(errorMessage(reason))
+    }
+  }
 
   return (
     <section className="surface combined-analysis">
@@ -284,11 +364,21 @@ export function CombinedProductAnalysis({
       {error && <div className="error-banner" role="alert"><span>!</span>{error}</div>}
       {result && (
         <div className="combined-results">
+          <div className="performance-export-actions">
+            <span>Export this view</span>
+            <button type="button" className="secondary-button" disabled={loading} onClick={() => { void exportCombinedReport(false) }}>Download PDF</button>
+            {typeof navigator.share === 'function' && <button type="button" className="secondary-button" disabled={loading} onClick={() => { void exportCombinedReport(true) }}>Share PDF</button>}
+          </div>
           <div className="combined-total"><span>COMBINED RESULT</span><strong>{result.value ?? '—'} <small>{result.unit}</small></strong><p>{result.left.value} {result.left.unit} {operatorSymbol(operator)} {result.right.value} {result.right.unit}</p></div>
           {combinedTarget !== undefined && result.value !== null && <div className="combined-total"><span>SAVED TARGET COMPARISON</span><strong>{targetVariance === undefined ? '—' : targetVariance} <small>{result.unit} variance</small></strong><p>Combined target: {combinedTarget} {result.unit}. A positive or negative variance is shown without changing your target.</p></div>}
           {combinedTarget === undefined && (left.some((part) => part.targetId) || right.some((part) => part.targetId)) && <p className="form-hint">Select a matching fixed target for every item on both sides to calculate a combined target variance.</p>}
-          {result.timeSeries.length > 0 && operator !== 'multiply' && operator !== 'divide' && leftUnits.size === 1 && rightUnits.size === 1 && [...leftUnits][0] === [...rightUnits][0] && (
-            <CombinedTrendChart result={result} />
+          {result.timeSeries.length > 0 && analysisPresentation && operator !== 'multiply' && operator !== 'divide' && leftUnits.size === 1 && rightUnits.size === 1 && [...leftUnits][0] === [...rightUnits][0] && (
+            <CombinedTrendChart
+              result={result}
+              range={analysisPresentation.range}
+              operator={analysisPresentation.operator}
+              onPeriodSelect={loadExactPeriod}
+            />
           )}
           {(operator === 'multiply' || operator === 'divide' || leftUnits.size !== 1 || rightUnits.size !== 1 || [...leftUnits][0] !== [...rightUnits][0]) && (
             <p className="form-hint">A shared-scale comparison chart is hidden because the selected operation combines values that are not directly comparable on one scale. The period table keeps the original values and units.</p>
@@ -301,38 +391,112 @@ export function CombinedProductAnalysis({
   )
 }
 
-function CombinedTrendChart({ result }: { result: CombinedResult }) {
-  const values = result.timeSeries.flatMap((period) => [
-    period.left,
-    period.right,
+type ExactCombinedPeriod = { left: number; right: number; value: number | null }
+type CombinedPeriodGroup = Omit<ChartPeriodGroup, 'value'> & {
+  left: number | null
+  right: number | null
+  value: number | null
+}
+type CombinedSelection = {
+  label: string
+  series: string
+  from: string
+  to: string
+  status: 'loading' | 'loaded' | 'error'
+  exact?: ExactCombinedPeriod
+  error?: string
+}
+
+function CombinedTrendChart({ result, range, operator, onPeriodSelect }: {
+  result: CombinedResult
+  range: ChartRange
+  operator: Operator
+  onPeriodSelect: (from: string, to: string) => Promise<CombinedResult>
+}) {
+  const [selection, setSelection] = useState<CombinedSelection>()
+  const selectionRequest = useRef(0)
+  const leftGroups = groupChartPeriods(
+    result.timeSeries.map((period) => ({ period: period.period, value: period.left, events: 1 })),
+    range,
+    'sum',
+  )
+  const periodByKey = new Map(result.timeSeries.map((period) => [period.period, period]))
+  const periodKeys = chartPeriodKeys(range)
+  const isGrouped = periodKeys.length > leftGroups.length
+  const periods: CombinedPeriodGroup[] = leftGroups.map((group) => {
+    const sourcePeriods = periodKeys.slice(group.startIndex, group.endIndex).flatMap((key) => {
+      const period = periodByKey.get(key)
+      return period ? [period] : []
+    })
+    return {
+      ...group,
+      left: sourcePeriods.length ? sourcePeriods.reduce((total, period) => total + period.left, 0) : null,
+      right: sourcePeriods.length ? sourcePeriods.reduce((total, period) => total + period.right, 0) : null,
+      value: sourcePeriods.some((period) => period.value !== null)
+        ? sourcePeriods.reduce((total, period) => total + (period.value ?? 0), 0)
+        : null,
+    }
+  })
+  const values = periods.flatMap((period) => [
+    ...(period.left === null ? [] : [period.left]),
+    ...(period.right === null ? [] : [period.right]),
     ...(period.value === null ? [] : [period.value]),
   ])
   const minimum = Math.min(...values)
   const maximum = Math.max(...values)
   const span = maximum - minimum || Math.abs(maximum) || 1
-  const x = (index: number) => result.timeSeries.length < 2
+  const x = (index: number) => periods.length < 2
     ? 46
-    : 46 + index * (668 / (result.timeSeries.length - 1))
+    : 46 + index * (668 / (periods.length - 1))
   const y = (value: number) => 204 - ((value - (minimum - span * 0.1)) / (span * 1.2)) * 170
-  const path = (select: (period: CombinedResult['timeSeries'][number]) => number | null) => {
-    let hasPreviousValue = false
-    return result.timeSeries.map((period, index) => {
-      const value = select(period)
-      if (value === null) {
-        hasPreviousValue = false
-        return ''
-      }
-      const command = hasPreviousValue ? 'L' : 'M'
-      hasPreviousValue = true
-      return `${command}${x(index).toFixed(1)} ${y(value).toFixed(1)}`
-    }).join(' ')
+  const path = (select: (period: CombinedPeriodGroup) => number | null) => {
+    return chartLinePath(periods.map((period) => ({ value: select(period) })), x, y)
   }
+  async function selectPeriod(period: CombinedPeriodGroup, series: string) {
+    const request = ++selectionRequest.current
+    setSelection({
+      label: combinedPeriodLabel(period),
+      series,
+      from: period.from,
+      to: period.to,
+      status: 'loading',
+    })
+    try {
+      const exact = await onPeriodSelect(period.from, period.to)
+      if (request === selectionRequest.current) {
+        setSelection({
+          label: combinedPeriodLabel(period),
+          series,
+          from: period.from,
+          to: period.to,
+          status: 'loaded',
+          exact: { left: exact.left.value, right: exact.right.value, value: exact.value },
+        })
+      }
+    } catch (reason) {
+      if (request === selectionRequest.current) {
+        setSelection({
+          label: combinedPeriodLabel(period),
+          series,
+          from: period.from,
+          to: period.to,
+          status: 'error',
+          error: reason instanceof Error ? reason.message : 'Could not load the exact values for this period.',
+        })
+      }
+    }
+  }
+
+  useEffect(() => {
+    selectionRequest.current += 1
+    setSelection(undefined)
+  }, [result, range.from, range.to, range.bucket, operator])
 
   return (
     <section className="combined-trend-card">
-      <div className="performance-chart-heading"><div><h3>Group comparison over time</h3><p>Actual values use the same {result.left.unit} scale.</p></div></div>
+      <div className="performance-chart-heading"><div><h3>Group comparison over time</h3><p>Actual values use the same {result.left.unit} scale. {isGrouped ? `Grouped into ${periods.length} points. ` : ''}Select a date label for exact values.</p></div></div>
       <div className="combined-trend-legend"><span><i className="combined-line-left" /> First group</span><span><i className="combined-line-right" /> Second group</span><span><i className="combined-line-result" /> Result</span></div>
-      <svg className="performance-trend-chart" viewBox="0 0 760 240" role="img" aria-label="Combined product group comparison over time">
+      <svg className="performance-trend-chart" viewBox="0 0 760 280" role="group" aria-label="Combined product group comparison over time">
         {[0, 1, 2, 3].map((tick) => {
           const value = minimum - span * 0.1 + span * 1.2 * tick / 3
           const tickY = y(value)
@@ -341,20 +505,93 @@ function CombinedTrendChart({ result }: { result: CombinedResult }) {
         <path d={path((period) => period.left)} className="combined-series-left" />
         <path d={path((period) => period.right)} className="combined-series-right" />
         <path d={path((period) => period.value)} className="combined-series-result" />
-        {result.timeSeries.map((period, index) => (
-          <g key={period.period}>
-            <circle cx={x(index)} cy={y(period.left)} r="3.5" className="combined-point-left"><title>{`${period.period}: first group ${period.left} ${result.left.unit}`}</title></circle>
-            <circle cx={x(index)} cy={y(period.right)} r="3.5" className="combined-point-right"><title>{`${period.period}: second group ${period.right} ${result.right.unit}`}</title></circle>
-            {period.value !== null && <circle cx={x(index)} cy={y(period.value)} r="3.5" className="combined-point-result"><title>{`${period.period}: result ${period.value} ${result.unit}`}</title></circle>}
+        {periods.map((period, index) => (
+          <g key={`${period.period}-${index}`}>
+            {period.left !== null && <circle cx={x(index)} cy={y(period.left)} r="3.5" className="combined-point-left"><title>{`${combinedPeriodLabel(period)}: first group ${period.left} ${result.left.unit}`}</title></circle>}
+            {period.right !== null && <circle cx={x(index)} cy={y(period.right)} r="3.5" className="combined-point-right"><title>{`${combinedPeriodLabel(period)}: second group ${period.right} ${result.right.unit}`}</title></circle>}
+            {period.value !== null && <circle cx={x(index)} cy={y(period.value)} r="3.5" className="combined-point-result"><title>{`${combinedPeriodLabel(period)}: result ${period.value} ${result.unit}`}</title></circle>}
           </g>
         ))}
-        {result.timeSeries.map((period, index) => (index === 0 || index === result.timeSeries.length - 1 ||
-          index === Math.floor(result.timeSeries.length / 2)) && (
-          <text key={period.period} x={x(index)} y="232" textAnchor="middle" className="chart-axis-label">{period.period}</text>
-        ))}
+        {periods.map((period, index) => {
+          const tickX = x(index)
+          const labelY = 232
+          const hasValue = period.left !== null || period.right !== null || period.value !== null
+          const isLoading = selection?.status === 'loading' &&
+            selection.from === period.from && selection.to === period.to
+          const rotateLabel = periods.length > 10
+          const label = combinedAxisLabel(period)
+          const hitWidth = periods.length < 2 ? 32 : 668 / (periods.length - 1)
+          return <g key={period.period}>
+            {hasValue
+              ? <g
+                className="chart-axis-period-control"
+                role="button"
+                tabIndex={0}
+                aria-label={`Load exact values for ${combinedPeriodLabel(period)}`}
+                aria-busy={isLoading}
+                onClick={() => { void selectPeriod(period, 'combined groups') }}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault()
+                    void selectPeriod(period, 'combined groups')
+                  }
+                }}
+              >
+                <rect
+                  x={tickX - hitWidth / 2}
+                  y="208"
+                  width={hitWidth}
+                  height="68"
+                  className="chart-axis-period-hitarea"
+                />
+                <g transform={rotateLabel ? `rotate(-45 ${tickX} ${labelY})` : undefined}>
+                  {isLoading
+                    ? <circle cx={tickX} cy={labelY - 5} r="6" className="chart-date-loading-indicator" />
+                    : <text
+                      x={tickX}
+                      y={labelY}
+                      textAnchor={rotateLabel ? 'end' : index === 0 ? 'start' : index === periods.length - 1 ? 'end' : 'middle'}
+                      className="chart-axis-label chart-axis-period-label"
+                    >{label}</text>}
+                </g>
+                <title>{`Load exact values for ${combinedPeriodLabel(period)}`}</title>
+              </g>
+              : <text x={tickX} y={labelY} textAnchor="middle" className="chart-axis-label chart-axis-period-label">
+                <title>{combinedPeriodLabel(period)}</title>
+                {label}
+              </text>}
+          </g>
+        })}
       </svg>
+      {selection && <div className="performance-period-detail" aria-live="polite">
+        <span>{selection.label} · {selection.series}</span>
+        {selection.status === 'loading'
+          ? <p role="status"><i className="spinner" /> Loading exact values…</p>
+          : selection.status === 'error'
+            ? <p role="alert">{selection.error}</p>
+            : <p role="status">
+              Exact values: first group <strong>{selection.exact?.left} {result.left.unit}</strong>
+              {' · '}second group <strong>{selection.exact?.right} {result.right.unit}</strong>
+              {' · '}result <strong>{selection.exact?.value ?? '—'} {result.unit}</strong>
+            </p>}
+      </div>}
     </section>
   )
+}
+
+function combinedPeriodLabel(period: Pick<ChartPeriodGroup, 'period'>): string {
+  const format = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value)
+    ? value.slice(5).replace('-', '/')
+    : value
+  const labels = period.period.split('–').map(format)
+  return labels.join('–')
+}
+
+function combinedAxisLabel(period: Pick<ChartPeriodGroup, 'period'>): string {
+  const start = period.period.split('–')[0]
+  return /^\d{4}-\d{2}-\d{2}$/.test(start)
+    ? start.slice(5).replace('-', '/')
+    : start
 }
 
 function operatorSymbol(operator: Operator): string {

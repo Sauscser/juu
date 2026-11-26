@@ -36,6 +36,10 @@ function formatKes(value: number): string {
     maximumFractionDigits: 2,
   }).format(value)
 }
+
+function formatPresentationReads(value: number): string {
+  return value.toLocaleString(undefined, { maximumFractionDigits: 3 })
+}
 type EventType = { key: string; label: string; description: string; productIds?: string[]; fields: EventField[] }
 type EventContract = {
   version: number
@@ -1403,9 +1407,9 @@ function BillingPage({ apiUrl }: { apiUrl: string }) {
             <div className="surface billing-rate-notice">
               <strong>Current rates</strong>
               <span>Accepted partner data: {formatKes(billing.rates.ingestionKesPer1000)} per 1,000 calls</span>
-              <span>Performance presentations: {formatKes(billing.rates.presentationKesPer1000)} per 1,000 successful reads</span>
+              <span>Performance presentations: {formatKes(billing.rates.presentationKesPer1000)} per 1,000 30-day-equivalent reads</span>
               {billing.nextRates && (
-                <small>Rates change on {billing.nextRates.effectiveMonth}: data {formatKes(billing.nextRates.ingestionKesPer1000)} / 1,000; presentations {formatKes(billing.nextRates.presentationKesPer1000)} / 1,000.</small>
+                <small>Rates change on {billing.nextRates.effectiveMonth}: data {formatKes(billing.nextRates.ingestionKesPer1000)} / 1,000; presentations {formatKes(billing.nextRates.presentationKesPer1000)} / 1,000 30-day-equivalent reads.</small>
               )}
             </div>
           )}
@@ -1429,9 +1433,9 @@ function BillingPage({ apiUrl }: { apiUrl: string }) {
               <small>Unique accepted event submissions</small>
             </article>
             <article className="surface billing-summary-card">
-              <span className="eyebrow">PERFORMANCE PRESENTATIONS</span>
-              <strong>{billing.currentMonth.presentationCalls.toLocaleString()}</strong>
-              <small>Successful report reads</small>
+              <span className="eyebrow">30-DAY-EQUIVALENT PRESENTATIONS</span>
+              <strong>{formatPresentationReads(billing.currentMonth.presentationCalls)}</strong>
+              <small>Successful report reads, weighted by inclusive date range</small>
             </article>
           </section>
           <section className="surface key-table">
@@ -1444,12 +1448,12 @@ function BillingPage({ apiUrl }: { apiUrl: string }) {
               : (
                 <div className="table-wrap">
                   <table>
-                    <thead><tr><th>PERIOD</th><th>DATA CALLS</th><th>PRESENTATION READS</th><th>AMOUNT DUE</th><th>STATUS</th><th /></tr></thead>
+                    <thead><tr><th>PERIOD</th><th>DATA CALLS</th><th>PRESENTATION 30-DAY EQUIVALENTS</th><th>AMOUNT DUE</th><th>STATUS</th><th /></tr></thead>
                     <tbody>{billing.invoices.map((invoice) => (
                       <tr key={invoice.invoiceNumber}>
                         <td>{invoice.month}</td>
                         <td>{invoice.ingestionCalls.toLocaleString()}</td>
-                        <td>{invoice.presentationCalls.toLocaleString()}</td>
+                        <td>{formatPresentationReads(invoice.presentationCalls)}</td>
                         <td>{formatKes(invoice.totalAmountKes)}</td>
                         <td><span className={`status-pill ${invoice.paymentStatus === 'paid' || invoice.paymentStatus === 'no balance' ? 'active' : 'inactive'}`}><span />{invoice.paymentStatus === 'no balance' ? 'No balance' : invoice.paymentStatus}</span>{invoice.paymentSource === 'manual' && <small className="billing-due-date">Recorded by Juu{invoice.paymentMethod ? ` · ${invoice.paymentMethod}` : ''}{invoice.paymentReference ? ` · ${invoice.paymentReference}` : ''}</small>}{invoice.paymentStatus !== 'paid' && invoice.paymentStatus !== 'no balance' && <small className="billing-due-date">Due {formatDate(invoice.dueAt)}</small>}</td>
                         <td className="billing-actions">

@@ -7,8 +7,33 @@ export interface BillingUsage {
   month: string
   ingestionCalls: number
   presentationCalls: number
+  presentationDays?: number
   ingestionKesPer1000Cents: number
   presentationKesPer1000Cents: number
+}
+
+export function readBillingUsage(item: Record<string, unknown>): BillingUsage {
+  const month = typeof item.sk === 'string' ? item.sk.slice('BILLING#'.length) : ''
+  const presentationCalls = item.presentationCalls === undefined ? 0 : item.presentationCalls
+  const presentationDays = item.presentationDays === undefined ? 0 : item.presentationDays
+  if (!/^BILLING#\d{4}-(0[1-9]|1[0-2])$/.test(String(item.sk)) ||
+    !isNonNegativeInteger(item.ingestionCalls) ||
+    !isNonNegativeInteger(presentationCalls) ||
+    !isNonNegativeInteger(presentationDays) ||
+    !Number.isSafeInteger(presentationCalls * 30 + presentationDays) ||
+    !isPositiveInteger(item.ingestionKesPer1000Cents) ||
+    !isPositiveInteger(item.presentationKesPer1000Cents)) {
+    throw new Error('Stored company billing usage is malformed')
+  }
+  const totalPresentationDays = presentationCalls * 30 + presentationDays
+  return {
+    month,
+    ingestionCalls: item.ingestionCalls,
+    presentationCalls: totalPresentationDays / 30,
+    presentationDays: totalPresentationDays,
+    ingestionKesPer1000Cents: item.ingestionKesPer1000Cents,
+    presentationKesPer1000Cents: item.presentationKesPer1000Cents,
+  }
 }
 
 export interface BillingInvoice {
@@ -78,15 +103,27 @@ export function currentBillingMonth(date = new Date()): string {
   return `${year}-${month}`
 }
 
+export function inclusiveCalendarDays(from: string, to: string): number {
+  const start = new Date(`${from}T00:00:00.000Z`)
+  const end = new Date(`${to}T00:00:00.000Z`)
+  if (!isDateOnly(from) || !isDateOnly(to) || from > to ||
+    !Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) ||
+    start.toISOString().slice(0, 10) !== from || end.toISOString().slice(0, 10) !== to) {
+    throw new Error('Cannot calculate presentation usage from an invalid date range')
+  }
+  return Math.floor((end.getTime() - start.getTime()) / 86_400_000) + 1
+}
+
 export function createBillingInvoice(
   companyId: string,
   companyName: string,
   usage: BillingUsage,
   issuedAt = new Date().toISOString(),
 ): BillingInvoice {
+  const presentationDays = usage.presentationDays ?? usage.presentationCalls * 30
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(usage.month) ||
     !Number.isSafeInteger(usage.ingestionCalls) || usage.ingestionCalls < 0 ||
-    !Number.isSafeInteger(usage.presentationCalls) || usage.presentationCalls < 0 ||
+    !Number.isSafeInteger(presentationDays) || presentationDays < 0 ||
     !Number.isSafeInteger(usage.ingestionKesPer1000Cents) || usage.ingestionKesPer1000Cents <= 0 ||
     !Number.isSafeInteger(usage.presentationKesPer1000Cents) || usage.presentationKesPer1000Cents <= 0) {
     throw new Error('Cannot invoice malformed monthly billing usage')
@@ -95,8 +132,8 @@ export function createBillingInvoice(
     usage.ingestionCalls,
     usage.ingestionKesPer1000Cents,
   )
-  const presentationAmountCents = amountCents(
-    usage.presentationCalls,
+  const presentationAmountCents = proratedAmountCents(
+    presentationDays,
     usage.presentationKesPer1000Cents,
   )
   if (ingestionAmountCents + presentationAmountCents > Number.MAX_SAFE_INTEGER) {
@@ -111,7 +148,7 @@ export function createBillingInvoice(
     issuedAt,
     dueAt,
     ingestionCalls: usage.ingestionCalls,
-    presentationCalls: usage.presentationCalls,
+    presentationCalls: presentationDays / 30,
     ingestionKesPer1000: usage.ingestionKesPer1000Cents / 100,
     presentationKesPer1000: usage.presentationKesPer1000Cents / 100,
     ingestionAmountCents,
@@ -131,7 +168,7 @@ export function createInvoicePdf(invoice: BillingInvoice): string {
     '',
     'Billable usage',
     `Accepted partner data calls: ${invoice.ingestionCalls} at KES ${formatKes(invoice.ingestionKesPer1000)} per 1,000`,
-    `Performance presentation reads: ${invoice.presentationCalls} at KES ${formatKes(invoice.presentationKesPer1000)} per 1,000`,
+    `Performance presentations: ${formatPresentationReads(invoice.presentationCalls)} 30-day-equivalent reads at KES ${formatKes(invoice.presentationKesPer1000)} per 1,000`,
     '',
     `Data calls: KES ${formatCents(invoice.ingestionAmountCents)}`,
     `Presentation reads: KES ${formatCents(invoice.presentationAmountCents)}`,
@@ -198,6 +235,33 @@ function amountCents(calls: number, rateCentsPer1000: number): number {
     throw new Error('Invoice amount exceeds the supported KES precision')
   }
   return Number(amount)
+}
+
+function proratedAmountCents(presentationDays: number, rateCentsPer1000: number): number {
+  if (!isNonNegativeInteger(presentationDays) || !isPositiveInteger(rateCentsPer1000)) {
+    throw new Error('Cannot calculate an invoice from invalid presentation usage or rates')
+  }
+  const amount = (BigInt(presentationDays) * BigInt(rateCentsPer1000) + 15_000n) / 30_000n
+  if (amount > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error('Invoice amount exceeds the supported KES precision')
+  }
+  return Number(amount)
+}
+
+function formatPresentationReads(reads: number): string {
+  return reads.toFixed(3).replace(/0+$/, '').replace(/\.$/, '')
+}
+
+function isPositiveInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+}
+
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function isDateOnly(value: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(value)
 }
 
 function wrapPdfLine(value: string): string[] {

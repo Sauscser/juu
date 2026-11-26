@@ -572,6 +572,9 @@ td code { color: #7f8c82; font-size: 8px; }
 .performance-geography-filter .boundary-picker { background: #fff; }
 .performance-geography-filter .boundary-intro { font-size: 10px; }
 .performance-results { padding: 20px; }
+.performance-export-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; padding-bottom: 12px; border-bottom: 1px solid #edf0ec; margin-bottom: 13px; }
+.performance-export-actions > span { margin-right: auto; color: #78857c; font-size: 9px; font-weight: 600; }
+.performance-export-actions .secondary-button { min-height: 31px; font-size: 9px; }
 .performance-total { display: flex; flex-direction: column; gap: 7px; padding-bottom: 18px; }
 .performance-total strong { color: #2d483a; font-size: 30px; }
 .performance-total strong small { color: #76837a; font-size: 14px; }
@@ -598,6 +601,12 @@ td code { color: #7f8c82; font-size: 8px; }
 .chart-axis-title { fill: #36483c; font-size: 14px; font-weight: 700; }
 .chart-target-line { stroke: #c1815c; stroke-width: 1.5; stroke-dasharray: 6 4; }
 .chart-target-label { fill: #9e694d; font-size: 9px; }
+.chart-axis-period-control { cursor: pointer; outline: none; }
+.chart-axis-period-hitarea { fill: #fff; fill-opacity: .001; pointer-events: all; }
+.chart-axis-period-control:hover .chart-axis-period-hitarea { fill: #547b61; fill-opacity: .1; }
+.chart-axis-period-control:focus-visible .chart-axis-period-hitarea { fill: #547b61; fill-opacity: .08; stroke: #547b61; stroke-width: 1; }
+.chart-axis-period-label { font-size: 10px; }
+.chart-date-loading-indicator { fill: none; stroke: #589073; stroke-width: 2; stroke-linecap: round; stroke-dasharray: 22 16; transform-box: fill-box; transform-origin: center; animation: spin .8s linear infinite; }
 .performance-chart-expand { flex: 0 0 auto; }
 .performance-chart-backdrop { position: fixed; z-index: 1000; inset: 0; display: grid; place-items: center; padding: 20px; background: rgba(24, 35, 29, .62); }
 .performance-chart-dialog { display: flex; width: min(96vw, 1500px); height: min(94vh, 1000px); flex-direction: column; overflow: auto; padding: 20px 24px; border: 1px solid #e1e9e2; border-radius: 12px; background: #fff; box-shadow: 0 18px 70px #1118; }
@@ -634,6 +643,14 @@ td code { color: #7f8c82; font-size: 8px; }
 .performance-bar-track i.comparison { background: #879eb3; }
 .performance-bar-track i.negative.comparison { background: #c58b7b; }
 .performance-bar-row strong { min-width: 48px; color: #39483e; font-size: 9px; text-align: right; }
+.performance-bar-row-button { width: 100%; padding: 0; border: 0; border-radius: 4px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.performance-bar-row-button:hover, .performance-bar-row-button:focus-visible { background: #f5f8f4; outline: 2px solid #91aa96; outline-offset: 3px; }
+.performance-bar-row-button strong .spinner { display: inline-block; margin-left: 6px; vertical-align: middle; }
+.performance-period-detail { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 5px 12px; margin-top: 10px; padding: 9px 10px; border: 1px solid #e6ece5; border-radius: 6px; background: #f8faf7; }
+.performance-period-detail > span { color: #64746a; font-size: 10px; font-weight: 700; }
+.performance-period-detail p { display: flex; align-items: center; gap: 5px; margin: 0; color: #66746a; font-size: 10px; }
+.performance-period-detail p[role="alert"] { color: #934f44; }
+.performance-period-detail strong { color: #2d483a; }
 .performance-share-content { display: flex; align-items: center; gap: 16px; }
 .performance-share-content > svg { flex: 0 0 150px; max-width: 42%; }
 .donut-total-label { fill: #829087; font-size: 9px; }

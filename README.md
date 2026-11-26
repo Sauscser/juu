@@ -726,8 +726,25 @@ layer.
   sample standard deviation, median, quartiles, and range. A Gaussian reference
   curve can be selected when at least 30 observations have non-zero variation;
   it is explicitly a reference fit and does not test for normality. Trend charts
-  include labeled, denser axes and can be expanded into a large overlay that
-  closes with its button, Escape, or a click outside the chart.
+  and period bars group longer series into at most 30 time points (for example,
+  60 daily points become 30 two-day groups). Selecting a trend's date label or
+  period bar loads the exact server-calculated value for that date range, with
+  loading feedback on the selected date label. Trend lines connect available
+  values across periods with no observations. Paired-product charts use the
+  same date-label interaction; all charts and PDF charts follow the 30-point
+  limit. The distribution
+  histogram and Gaussian reference remain on the event-value axis and are not
+  date-downsampled. Trend charts include labeled, denser axes and can be expanded
+  into a large overlay that closes with its button, Escape, or a click outside
+  the chart.
+- Completed performance reports can be downloaded or shared as a detailed PDF.
+  The PDF records the selected date range, reporting interval, scope, products,
+  comparison and target context, and all reporting-period values. It mirrors
+  the selected visualization (including a selected Gaussian reference curve)
+  and includes the rendered boundary map and aggregated GPS dots when the map
+  is available. Paired-product analysis also supports PDF export with its group
+  definitions, operation, chart when the units are directly comparable, and
+  complete period table; that view does not display a map.
 - `POST /v1/admin/performance/combined` accepts a date range, operator, and
   `left`/`right` arrays of `{metricId, productId}` selections; an optional
   `orgUnitId` limits an admin report to that unit's subtree; an optional
@@ -954,13 +971,17 @@ layer.
 Company charges are usage-based in KES, with no free allowance or setup fee.
 When billing is enabled, Juu meters each newly accepted, unique partner event
 and each successful company or leader performance presentation read (including
-combined reports).
+combined reports). Presentation rates are for 1,000 30-day-equivalent reads:
+each successful report is weighted by its inclusive date range, so a 10-day
+report counts as one third of a read and a 60-day report counts as two. The
+monthly total is prorated and rounded to the nearest cent on the invoice.
 Rejected events, duplicate event IDs, failed reports, and company setup or
 configuration operations are not customer-billable. Map-boundary rendering
 currently uses no paid map API or tile service.
 
-Platform executives configure separate ingestion and presentation rates per
-1,000 billable calls in the executive dashboard, with no fixed maximum rate.
+Platform executives configure separate ingestion rates per 1,000 accepted
+events and presentation rates per 1,000 30-day-equivalent reads in the
+executive dashboard, with no fixed maximum rate.
 The initial rates take effect immediately; later changes are scheduled for the
 next calendar month. Rates are captured with each company's monthly usage so
 later changes do not alter closed-month calculations. Until rates are configured
@@ -1076,6 +1097,12 @@ until the CEO assigns products in Organization, so their leaders see no products
 and ingestion rejects events for a product the event's unit does not hold.
 This release also deployed the previously uncommitted performance-workspace,
 geography-filter and executive-console source changes.
+On 2026-11-25, Amplify deployment job 65 published the detailed performance
+PDF download/share feature to `main`. The PDF follows the selected report view,
+including charts, Gaussian distribution overlays, and the rendered location
+map where available; the paired-product report also supports PDF export. The
+production page, JavaScript and CSS bundles, and world map data returned HTTP
+200 after deployment.
 
 ## Next backend and product steps
 
@@ -1120,6 +1147,12 @@ and daily, weekly, monthly, quarterly, and annual report intervals. These
 source changes, together with the cascaded product assignment, were
 build- and test-verified and deployed to the production API and Amplify app on
 2026-10-19.
+On 2026-11-26, presentation billing was updated so the configured rate applies
+per 1,000 30-day-equivalent report reads, weighted by each successful report's
+inclusive date range and rounded on the monthly invoice. The backend Lambda was
+deployed with the production web origin preserved; Amplify `main` deployment
+job 68 published the matching billing interface. The live frontend assets and
+API health endpoint returned HTTP 200 after deployment.
 Public account registration is enabled for unassigned accounts; it grants no
 workspace access until a trusted operator assigns a Cognito group. NiSenti has
 not yet created organization units or leader assignments, and no partner

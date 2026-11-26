@@ -88,6 +88,19 @@ test('rejects duplicate and reserved custom field keys', () => {
   assert.ok(validateContract(invalid).some((error) => error.includes('non-reserved')))
 })
 
+test('returns validation errors for events missing eventId and occurredAt', () => {
+  const event = {
+    contractVersion: 1,
+    eventType: 'money_transfer',
+    productId: '01234567-89ab-4cde-8fab-0123456789ab',
+    location: { latitude: -0.4472086, longitude: 37.287554 },
+    fields: { amount: 3937.5 },
+  }
+  const errors = validatePartnerEvent(event, contract)
+  assert.ok(errors.includes('eventId must be a non-empty string of at most 128 characters'))
+  assert.ok(errors.includes('occurredAt must be a valid ISO 8601 timestamp'))
+})
+
 test('accepts a contract-matching event with standard sender location', () => {
   const event = {
     contractVersion: 1,

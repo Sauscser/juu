@@ -707,7 +707,7 @@ function BillingRatesPanel({ apiUrl }: { apiUrl: string }) {
       <div>
         <p className="eyebrow">PLATFORM PRICING · KES</p>
         <h2>Usage rates</h2>
-        <p>Set charges per 1,000 billable calls, including AWS usage, salaries, power, rent, support, and profit. You can enter any positive rate; there is no fixed maximum. Once billing is enabled in deployment configuration, these rates apply even if online payments are not configured; later changes take effect next calendar month. Overdue invoices pause company activity after the seven-day grace period. There is no free allowance, and setup/configuration actions are never metered.</p>
+        <p>Set charges per 1,000 accepted data calls and per 1,000 performance presentation reads covering 30 inclusive calendar days. Presentation usage is prorated by each report’s selected date range. Rates can cover AWS usage, salaries, power, rent, support, and profit. You can enter any positive rate; there is no fixed maximum. Once billing is enabled in deployment configuration, these rates apply even if online payments are not configured; later changes take effect next calendar month. Overdue invoices pause company activity after the seven-day grace period. There is no free allowance, and setup/configuration actions are never metered.</p>
         {settings && !settings.paymentsConfigured && (
           <div className="callout-warning">
             <strong>Online payments are not configured.</strong>
@@ -722,12 +722,12 @@ function BillingRatesPanel({ apiUrl }: { apiUrl: string }) {
         )}
         {settings?.current && (
           <p className="billing-current-rates">
-            Current: data calls KES {settings.current.ingestionKesPer1000.toFixed(2)} / 1,000 · presentation reads KES {settings.current.presentationKesPer1000.toFixed(2)} / 1,000
+            Current: data calls KES {settings.current.ingestionKesPer1000.toFixed(2)} / 1,000 · presentation reads KES {settings.current.presentationKesPer1000.toFixed(2)} / 1,000 30-day-equivalent reads
           </p>
         )}
         {settings?.next && (
           <p className="billing-current-rates">
-            Scheduled {settings.next.effectiveMonth}: data calls KES {settings.next.ingestionKesPer1000.toFixed(2)} / 1,000 · presentation reads KES {settings.next.presentationKesPer1000.toFixed(2)} / 1,000
+            Scheduled {settings.next.effectiveMonth}: data calls KES {settings.next.ingestionKesPer1000.toFixed(2)} / 1,000 · presentation reads KES {settings.next.presentationKesPer1000.toFixed(2)} / 1,000 30-day-equivalent reads
           </p>
         )}
         {error && <div className="executive-alert executive-alert-error" role="alert">{error}</div>}
@@ -739,7 +739,7 @@ function BillingRatesPanel({ apiUrl }: { apiUrl: string }) {
           <input type="number" min="0.01" step="0.01" value={ingestionRate} onChange={(event) => setIngestionRate(event.target.value)} required />
         </label>
         <label>
-          Performance presentation reads · KES per 1,000
+          Performance presentation reads (30-day range) · KES per 1,000
           <input type="number" min="0.01" step="0.01" value={presentationRate} onChange={(event) => setPresentationRate(event.target.value)} required />
         </label>
         <button className="primary-button" disabled={saving || loading}>{saving ? 'Saving…' : loading ? 'Loading rates…' : settings?.configured ? 'Schedule rate change' : 'Save billing rates'}</button>

@@ -5,6 +5,7 @@ import { CombinedProductAnalysis } from './CombinedProductAnalysis'
 import { GeoBoundaryPicker, type GeoBoundaryGeometry, type GeoBoundarySelection } from './GeoBoundaryPicker'
 import { PerformanceCharts, formatValue, type PerformanceReport, type PerformanceVisualization, type TeamBreakdownData } from './PerformanceCharts'
 import { compareValues, previousPeriodRange, samePeriodLastYearRange, type DateRange } from './performanceComparison'
+import { boundaryMapToPng, createPerformancePdf, downloadPdf, sharePdf } from './performancePdf'
 
 type Mode = 'single' | 'batch' | 'pair'
 type Bucket = 'day' | 'week' | 'month' | 'quarter' | 'year'
@@ -99,6 +100,10 @@ export function PerformanceWorkspace({
   const [running, setRunning] = useState(false)
   const [error, setError] = useState('')
   const requestCounter = useRef(0)
+  const performanceRequest = useRef<{
+    body: Record<string, unknown>
+    comparisonBody?: Record<string, unknown>
+  }>()
 
   const eventMetrics = useMemo(() => metrics.filter((metric) => metric.active && !metric.calculation), [metrics])
   // When a specific unit is chosen, only the products assigned to that unit (through the cascade) are offered.
@@ -209,6 +214,7 @@ export function PerformanceWorkspace({
   // Anything that changes what is being asked invalidates the figures on screen.
   useEffect(() => {
     requestCounter.current += 1
+    performanceRequest.current = undefined
     setReport(undefined)
     setHistoricalComparison(undefined)
     setRunning(false)
@@ -311,10 +317,11 @@ export function PerformanceWorkspace({
         method: 'POST',
         body: requestBody,
       })
-      const comparisonReportPromise = comparisonRange
+      const comparisonBody = comparisonRange ? { ...requestBody, ...comparisonRange } : undefined
+      const comparisonReportPromise = comparisonBody
         ? apiRequest<{ report: PerformanceReport }>(apiUrl, endpoint, {
           method: 'POST',
-          body: { ...requestBody, ...comparisonRange },
+          body: comparisonBody,
         })
         : undefined
       const [result, comparisonResult] = await Promise.all([
@@ -323,15 +330,32 @@ export function PerformanceWorkspace({
       ])
       if (request === requestCounter.current) {
         setReport(result.report)
+        performanceRequest.current = { body: requestBody, comparisonBody }
         setHistoricalComparison(comparisonResult && comparisonLabel
           ? { report: comparisonResult.report, label: comparisonLabel }
           : undefined)
       }
+
     } catch (reason) {
       if (request === requestCounter.current) setError(errorMessage(reason))
     } finally {
       if (request === requestCounter.current) setRunning(false)
     }
+  }
+
+  async function loadExactPeriod(from: string, to: string, series: 'current' | 'comparison') {
+    const savedRequest = performanceRequest.current
+    const baseBody = series === 'comparison' ? savedRequest?.comparisonBody : savedRequest?.body
+    if (!savedRequest || !baseBody) {
+      throw new Error(series === 'comparison'
+        ? 'No matching comparison report is available for this period.'
+        : 'No matching report is available for this period.')
+    }
+    const result = await apiRequest<{ report: PerformanceReport }>(apiUrl, endpoint, {
+      method: 'POST',
+      body: { ...baseBody, from, to },
+    })
+    return result.report.summary
   }
 
   // Moving the map re-runs the report so every figure above follows the area on screen.
@@ -355,6 +379,50 @@ export function PerformanceWorkspace({
     scopeName: scopeUnit?.name ?? rootLabel,
     levelDepth: levelDepth ? Number(levelDepth) : reportUnitId ? undefined : levels[0]?.[0],
   }) : undefined
+
+  async function exportPerformanceReport(share: boolean) {
+    if (!report || !metric) return
+    try {
+      const mapSvg = document.querySelector<SVGSVGElement>('.performance-map-section .boundary-map svg')
+      const mapImage = mapSvg ? await boundaryMapToPng(mapSvg) : undefined
+      const comparisonReport = historicalComparison?.report
+      const targetUnavailableReason = comparisonMode === 'target'
+        ? geography && targetMatchesRequest && !targetGeographyMatches
+          ? 'Targets are not assigned to this GPS geography'
+          : targetId ? 'The selected target does not match these report settings' : 'Choose a saved target'
+        : undefined
+      const filename = `juu-performance-${from}-to-${to}.pdf`
+      const blob = createPerformancePdf({
+        metric: metric.name,
+        scope: `${scopeUnit?.name ?? rootLabel}${levelDepth ? ` · ${levelLabel(Number(levelDepth), scope)}` : ''}`,
+        products: productNames,
+        productsById: Object.fromEntries(products.map((product) => [product.id, product.name])),
+        geography: geography?.boundaryName ?? 'All locations',
+        report,
+        visualization,
+        gaussianOverlay,
+        ...(comparisonReport && historicalComparison
+          ? { comparison: { label: historicalComparison.label, report: comparisonReport } }
+          : {}),
+        ...(comparisonMode === 'target'
+          ? {
+            target: {
+              label: reportTarget?.period ? `Target · ${reportTarget.period}` : 'Target',
+              ...(reportTarget ? { value: reportTarget.targetValue } : {}),
+              ...(targetUnavailableReason ? { unavailableReason: targetUnavailableReason } : {}),
+            },
+          }
+          : {}),
+        ...(teams ? { teams } : {}),
+        ...(mapImage ? { mapImage } : {}),
+      })
+      if (share) await sharePdf(blob, filename)
+      else downloadPdf(blob, filename)
+      setError('')
+    } catch (reason) {
+      setError(errorMessage(reason))
+    }
+  }
 
   return (
     <div className="performance-workspace">
@@ -486,6 +554,11 @@ export function PerformanceWorkspace({
 
           {report && (
             <section className="surface performance-results">
+              <div className="performance-export-actions">
+                <span>Export this view</span>
+                <button type="button" className="secondary-button" disabled={running} onClick={() => { void exportPerformanceReport(false) }}>Download PDF</button>
+                {typeof navigator.share === 'function' && <button type="button" className="secondary-button" disabled={running} onClick={() => { void exportPerformanceReport(true) }}>Share PDF</button>}
+              </div>
               <div className="performance-context" aria-live="polite">
                 <strong>{productNames.length > 2 ? `${productNames.slice(0, 2).join(', ')} +${productNames.length - 2} more` : productNames.join(', ')}</strong>
                 <span>{metric?.name}</span>
@@ -515,7 +588,11 @@ export function PerformanceWorkspace({
                     value: historicalComparison.report.summary.value,
                     periods: historicalComparison.report.timeSeries,
                     range: historicalComparison.report.range
-                      ? { from: historicalComparison.report.range.from, bucket: historicalComparison.report.range.bucket }
+                      ? {
+                        from: historicalComparison.report.range.from,
+                        to: historicalComparison.report.range.to,
+                        bucket: historicalComparison.report.range.bucket,
+                      }
                       : undefined,
                     ...compareValues(report.summary.value, historicalComparison.report.summary.value),
                   }
@@ -527,8 +604,11 @@ export function PerformanceWorkspace({
                     ? 'Targets are not assigned to this GPS geography'
                     : targetId ? 'The selected target does not match these report settings' : 'Choose a saved target'
                   : undefined}
+                onPeriodSelect={loadExactPeriod}
               />
-              <div className="table-wrap"><table><thead><tr><th>PERIOD</th><th>VALUE</th><th>EVENTS</th></tr></thead><tbody>{report.timeSeries.map((period) => <tr key={period.period}><td>{period.period}</td><td>{period.value}</td><td>{period.events}</td></tr>)}</tbody></table></div>
+              {report.timeSeries.length
+                ? <div className="table-wrap"><table><thead><tr><th>PERIOD</th><th>VALUE</th><th>EVENTS</th></tr></thead><tbody>{report.timeSeries.map((period) => <tr key={period.period}><td>{period.period}</td><td>{period.value}</td><td>{period.events}</td></tr>)}</tbody></table></div>
+                : <p className="form-hint">No calculated results to list for this selection.</p>}
             </section>
           )}
           {hasRun && !report && !running && !error && <p className="form-hint" role="status">Your selection changed. Press Run report to refresh the figures.</p>}
@@ -564,6 +644,7 @@ export function PerformanceWorkspace({
       )}
     </div>
   )
+
 }
 
 function teamBreakdown({
